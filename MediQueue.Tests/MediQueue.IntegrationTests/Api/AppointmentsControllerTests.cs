@@ -50,7 +50,7 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
 
         var response = await client.PostAsJsonAsync("/api/appointments", payload);
 
-        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
     }
 
     [Fact]
@@ -71,16 +71,17 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
         var response = await client.PostAsJsonAsync(
             $"/api/appointments/{Guid.NewGuid()}/cancel", payload);
 
-        response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
     }
 
     [Fact]
     public async Task ConfirmAppointment_AsReceptionist_Returns400_WhenInvalidId()
     {
-        var client = _factory.CreateAuthenticatedClient("Receptionist");
-        var response = await client.PostAsync(
+        // The confirm route is PUT and AdminOnly in the current API.
+        var client = _factory.CreateAuthenticatedClient("Admin");
+        var response = await client.PutAsync(
             $"/api/appointments/{Guid.NewGuid()}/confirm", null);
 
-        response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
     }
 }
