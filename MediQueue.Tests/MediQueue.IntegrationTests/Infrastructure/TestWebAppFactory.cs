@@ -42,6 +42,14 @@ public class TestWebAppFactory : WebApplicationFactory<Program>
             services.RemoveAll<JobStorage>();
             services.AddSingleton<JobStorage>(_ => new InMemoryStorage());
 
+            // EF Core 9 keeps the app's provider (SQL Server) in per-context option configurations.
+            // Remove them too, otherwise two database providers end up registered.
+            foreach (var d in services.Where(d =>
+                         d.ServiceType.IsGenericType
+                         && d.ServiceType.Name.StartsWith("IDbContextOptionsConfiguration")
+                         && d.ServiceType.GenericTypeArguments[0] == typeof(ClinicDbContext)).ToList())
+                services.Remove(d);
+
             services.AddDbContext<ClinicDbContext>(options =>
             {
                 options.UseInMemoryDatabase("MediQueueTestDb");
