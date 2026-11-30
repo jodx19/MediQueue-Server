@@ -1,0 +1,23 @@
+name: cleanup-publish-files
+on:
+  push:
+    branches: [docs/readme-and-ci]
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: docs/readme-and-ci
+      - name: Remove publish files and update .gitignore
+        run: |
+          git rm -q --ignore-unmatch -- 'MediQueue.API/Properties/PublishProfiles/*.pubxml'
+          if ! grep -q 'publishSettings' .gitignore; then
+            printf '\n# Deployment credentials and local config (never commit)\n*.publishSettings\n**/PublishProfiles/*.pubxml\n*.user\n.env\nappsettings.Production.json\n' >> .gitignore
+          fi
+          git add .gitignore
+          git config user.name "jodx19"
+          git config user.email "jodx19@users.noreply.github.com"
+          git diff --cached --quiet || (git commit -m "Remove publish profile and ignore deployment files" && git push)
