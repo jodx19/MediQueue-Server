@@ -39,8 +39,18 @@ public class TestWebAppFactory : WebApplicationFactory<Program>
                 services.Remove(descriptor);
 
             // Hangfire would otherwise connect to the configured SQL Server / PostgreSQL at startup.
+            // The app's AddHangfire callback (SQL Server / PostgreSQL storage) runs when IGlobalConfiguration
+            // is resolved, so replace it, the storage, and the background job server host.
             services.RemoveAll<JobStorage>();
-            services.AddSingleton<JobStorage>(_ => new InMemoryStorage());
+            services.RemoveAll<IGlobalConfiguration>();
+            foreach (var h in services.Where(d =>
+                         d.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService)
+                         && (d.ImplementationType?.Name.Contains("BackgroundJobServer") ?? false)).ToList())
+                services.Remove(h);
+            var jobStorage = new InMemoryStorage();
+            services.AddSingleton<JobStorage>(jobStorage);
+            services.AddSingleton<IGlobalConfiguration>(_ => GlobalConfiguration.Configuration);
+            GlobalConfiguration.Configuration.UseStorage(jobStorage);
 
             // EF Core 9 keeps the app's provider (SQL Server) in per-context option configurations.
             // Remove them too, otherwise two database providers end up registered.
