@@ -15,9 +15,7 @@ MediQueue.Application     ← Use cases (MediatR, FluentValidation, DTOs)
     ↑
 MediQueue.Infrastructure  ← Technical implementations (EF Core, Caching, etc.)
     ↑
-MediQueue.API             ← Presentation (Controllers, SignalR Hubs, Middleware)
-    ↑
-MediQueue.Server.Host     ← Composition Root (Program.cs only)
+MediQueue.API             ← Presentation (Controllers, SignalR Hubs, Middleware, Program.cs)
 ```
 
 ---
@@ -25,15 +23,16 @@ MediQueue.Server.Host     ← Composition Root (Program.cs only)
 ## 🏗️ Project Structure
 
 ```
-MediQueue EMR Clinic System/
-├── MediQueue.Server/       ← .NET 9 Backend
-│   ├── MediQueue.Domain/         # Core Entities & Logic
-│   ├── MediQueue.Application/    # Use cases & DTOs
-│   ├── MediQueue.Infrastructure/ # Persistence & Services
-│   ├── MediQueue.API/            # Controllers & Middleware
-│   └── MediQueue.Server.Host/    # Startup Project
-└── MediQueue.Client/       ← Angular 18 Frontend
+MediQueue-Server/
+├── MediQueue.Domain/          # Core entities & logic
+├── MediQueue.Application/     # Use cases & DTOs
+├── MediQueue.Infrastructure/  # Persistence & services
+├── MediQueue.API/             # Controllers, hubs, middleware, Program.cs
+├── MediQueue.Tests/           # Unit and integration tests
+└── MediQueue.sln
 ```
+
+The Angular 18 client lives in a separate repo: [MediQueue-Client](https://github.com/jodx19/MediQueue-Client).
 
 ---
 
@@ -70,7 +69,7 @@ MediQueue EMR Clinic System/
 ## 🛠️ Getting Started (Backend)
 
 ### 1. Configuration (`appsettings.json`)
-Ensure your connection string is set in `MediQueue.Server.Host/appsettings.json`:
+Ensure your connection string is set in `MediQueue.API/appsettings.json` (copy `.env.example` for the other settings, and never commit real passwords or keys):
 ```json
 {
   "ConnectionStrings": {
@@ -82,36 +81,21 @@ Ensure your connection string is set in `MediQueue.Server.Host/appsettings.json`
 ### 2. Database Setup
 ```bash
 # From the root directory
-cd MediQueue.Server/MediQueue.Server.Host
+cd MediQueue.API
 dotnet ef database update --project ../MediQueue.Infrastructure --startup-project .
 ```
 
 ### 3. Running the App
 ```bash
-dotnet run --launch-profile "http"
+dotnet run --project MediQueue.API
 ```
-API available at: `http://localhost:5055/swagger`
+API available at: `http://localhost:5000/swagger`
 
 ---
 
-## 🛠️ Getting Started (Frontend)
+## 🛠️ Frontend
 
-### 1. Install Dependencies
-```bash
-cd MediQueue.Client
-npm install
-```
-
-### 2. Generate API Client
-```bash
-npm run generate:api
-```
-
-### 3. Run the App
-```bash
-npm start
-```
-App available at: `http://localhost:4200`
+See [MediQueue-Client](https://github.com/jodx19/MediQueue-Client) for setup (Angular 18, `npm install`, `npm start`).
 
 ---
 
@@ -126,4 +110,3 @@ App available at: `http://localhost:4200`
 ---
 
 *Built with ❤️ — Clean Architecture, SOLID principles, and a focus on scalability.*
-
