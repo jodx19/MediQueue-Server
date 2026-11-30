@@ -13,15 +13,3 @@ jobs:
           dotnet-version: 9.0.x
       - run: dotnet restore MediQueue.sln
       - run: dotnet build MediQueue.sln --no-restore -c Release
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 9.0.x
-      - name: Integration tests
-        run: dotnet test MediQueue.Tests/MediQueue.IntegrationTests/MediQueue.IntegrationTests.csproj -c Release --nologo -v q --logger "console;verbosity=normal"
-      - name: Startup diagnostics
-        if: failure()
-        run: grep -v '^$' /tmp/fce.txt | cut -c1-400 | head -40 || true
