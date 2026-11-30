@@ -12,6 +12,15 @@ namespace MediQueue.IntegrationTests.Infrastructure;
 
 public class TestWebAppFactory : WebApplicationFactory<Program>
 {
+    // TEMPORARY diagnostics: record first-chance exceptions so CI can show why the host fails to start.
+    static TestWebAppFactory()
+    {
+        AppDomain.CurrentDomain.FirstChanceException += (s, e) =>
+        {
+            try { System.IO.File.AppendAllText("/tmp/fce.txt", e.Exception.GetType().FullName + ": " + e.Exception.Message + "\n"); } catch { }
+        };
+    }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
