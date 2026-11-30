@@ -63,19 +63,22 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
     }
 
     [Fact]
-    public async Task CancelAppointment_AsReceptionist_Returns400_WhenInvalidId()
+    public async Task CancelAppointment_AsReceptionist_Returns422_WhenAppointmentNotFound()
     {
         var client = _factory.CreateAuthenticatedClient("Receptionist");
-        var payload = new { Reason = "Patient cancelled" };
+        var unknownId = Guid.NewGuid();
+        // Route id and body id must match, otherwise the controller returns "ID mismatch" before the handler runs.
+        var payload = new { AppointmentId = unknownId, Reason = "Patient cancelled the visit" };
 
-        var response = await client.PostAsJsonAsync(
-            $"/api/appointments/{Guid.NewGuid()}/cancel", payload);
+        var response = await client.PostAsJsonAsync($"/api/appointments/{unknownId}/cancel", payload);
 
-        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        // The handler returns Result.Failure("... was not found."), which the controller maps to 422.
+        response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("was not found");
     }
 
     [Fact]
-    public async Task ConfirmAppointment_AsReceptionist_Returns400_WhenInvalidId()
+    public async Task ConfirmAppointment_AsAdmin_Returns422_WhenAppointmentNotFound()
     {
         // The confirm route is PUT and AdminOnly in the current API.
         var client = _factory.CreateAuthenticatedClient("Admin");
@@ -83,5 +86,6 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
             $"/api/appointments/{Guid.NewGuid()}/confirm", null);
 
         response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("was not found");
     }
 }
