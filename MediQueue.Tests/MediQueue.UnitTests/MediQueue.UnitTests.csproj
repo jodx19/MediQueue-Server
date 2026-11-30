@@ -17,9 +17,6 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.*" />
   </ItemGroup>
   <ItemGroup>
-    <Using Include="Xunit" />
-  </ItemGroup>
-  <ItemGroup>
     <ProjectReference Include="..\..\MediQueue.Application\MediQueue.Application.csproj" />
     <ProjectReference Include="..\..\MediQueue.Domain\MediQueue.Domain.csproj" />
     <ProjectReference Include="..\..\MediQueue.Infrastructure\MediQueue.Infrastructure.csproj" />
