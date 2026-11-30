@@ -3,6 +3,9 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Hangfire;
+using Hangfire.InMemory;
 using MediQueue.Infrastructure.Persistence.Context;
 
 namespace MediQueue.IntegrationTests.Infrastructure;
@@ -13,12 +16,22 @@ public class TestWebAppFactory : WebApplicationFactory<Program>
     {
         builder.UseEnvironment("Testing");
 
+        // Settings read while the app registers its services must be supplied as host settings.
+        builder.UseSetting("JwtSettings:SecretKey", "TestSuperSecretKeyThatIsLongEnoughForHmacSha256!");
+        builder.UseSetting("JwtSettings:Issuer", "MediQueueTest");
+        builder.UseSetting("JwtSettings:Audience", "MediQueueTestClient");
+        builder.UseSetting("JwtSettings:ExpiryMinutes", "60");
+
         builder.ConfigureServices(services =>
         {
             var descriptor = services.SingleOrDefault(
                 d => d.ServiceType == typeof(DbContextOptions<ClinicDbContext>));
             if (descriptor != null)
                 services.Remove(descriptor);
+
+            // Hangfire would otherwise connect to the configured SQL Server / PostgreSQL at startup.
+            services.RemoveAll<JobStorage>();
+            services.AddSingleton<JobStorage>(_ => new InMemoryStorage());
 
             services.AddDbContext<ClinicDbContext>(options =>
             {
