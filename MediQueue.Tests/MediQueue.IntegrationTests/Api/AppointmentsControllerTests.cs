@@ -88,4 +88,17 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
         response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
         (await response.Content.ReadAsStringAsync()).Should().Contain("was not found");
     }
+
+    [Theory]
+    [InlineData("Receptionist")]
+    [InlineData("Doctor")]
+    [InlineData("Patient")]
+    public async Task ConfirmAppointment_WithRoleOutsideAdminOnlyPolicy_Returns403(string role)
+    {
+        // The AdminOnly policy requires the Admin role, so every other role must be forbidden.
+        var client = _factory.CreateAuthenticatedClient(role);
+        var response = await client.PutAsync($"/api/appointments/{Guid.NewGuid()}/confirm", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
 }
