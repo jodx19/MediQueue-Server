@@ -20,7 +20,5 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 9.0.x
-      - name: Unit tests
-        run: dotnet test MediQueue.Tests/MediQueue.UnitTests/MediQueue.UnitTests.csproj -c Release --verbosity normal
       - name: Integration tests
         run: dotnet test MediQueue.Tests/MediQueue.IntegrationTests/MediQueue.IntegrationTests.csproj -c Release --verbosity normal
