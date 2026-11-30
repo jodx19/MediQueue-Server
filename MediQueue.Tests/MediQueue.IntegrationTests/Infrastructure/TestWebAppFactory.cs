@@ -54,11 +54,8 @@ public class TestWebAppFactory : WebApplicationFactory<Program>
             {
                 options.UseInMemoryDatabase("MediQueueTestDb");
             });
-
-            var sp = services.BuildServiceProvider();
-            using var scope = sp.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<ClinicDbContext>();
-            db.Database.EnsureCreated();
+            // The app creates the in-memory schema and seeds it during startup; building a second
+            // service provider here would freeze the shared Serilog bootstrap logger twice.
         });
 
         builder.ConfigureAppConfiguration((context, config) =>
