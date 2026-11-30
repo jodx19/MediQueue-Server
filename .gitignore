@@ -87,3 +87,10 @@ publish/
 publish-*/
 *.zip
 
+
+# Deployment credentials and local config (never commit)
+*.publishSettings
+**/PublishProfiles/*.pubxml
+*.user
+.env
+appsettings.Production.json
