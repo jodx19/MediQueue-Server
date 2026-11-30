@@ -1,16 +1,35 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Hangfire;
+using Hangfire.InMemory;
 using MediQueue.Infrastructure.Persistence.Context;
 
 namespace MediQueue.IntegrationTests.Infrastructure;
 
 public class TestWebAppFactory : WebApplicationFactory<Program>
 {
+    // TEMPORARY diagnostics: record first-chance exceptions so CI can show why the host fails to start.
+    static TestWebAppFactory()
+    {
+        AppDomain.CurrentDomain.FirstChanceException += (s, e) =>
+        {
+            try { System.IO.File.AppendAllText("/tmp/fce.txt", e.Exception.GetType().FullName + ": " + e.Exception.Message + "\n"); } catch { }
+        };
+    }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
+
+        // Settings read while the app registers its services must be supplied as host settings.
+        builder.UseSetting("JwtSettings:SecretKey", "TestSuperSecretKeyThatIsLongEnoughForHmacSha256!");
+        builder.UseSetting("JwtSettings:Issuer", "MediQueueTest");
+        builder.UseSetting("JwtSettings:Audience", "MediQueueTestClient");
+        builder.UseSetting("JwtSettings:ExpiryMinutes", "60");
 
         builder.ConfigureServices(services =>
         {
@@ -18,6 +37,18 @@ public class TestWebAppFactory : WebApplicationFactory<Program>
                 d => d.ServiceType == typeof(DbContextOptions<ClinicDbContext>));
             if (descriptor != null)
                 services.Remove(descriptor);
+
+            // Hangfire would otherwise connect to the configured SQL Server / PostgreSQL at startup.
+            services.RemoveAll<JobStorage>();
+            services.AddSingleton<JobStorage>(_ => new InMemoryStorage());
+
+            // EF Core 9 keeps the app's provider (SQL Server) in per-context option configurations.
+            // Remove them too, otherwise two database providers end up registered.
+            foreach (var d in services.Where(d =>
+                         d.ServiceType.IsGenericType
+                         && d.ServiceType.Name.StartsWith("IDbContextOptionsConfiguration")
+                         && d.ServiceType.GenericTypeArguments[0] == typeof(ClinicDbContext)).ToList())
+                services.Remove(d);
 
             services.AddDbContext<ClinicDbContext>(options =>
             {
