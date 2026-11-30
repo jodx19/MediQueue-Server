@@ -21,4 +21,4 @@ jobs:
         with:
           dotnet-version: 9.0.x
       - name: Integration tests
-        run: dotnet test MediQueue.Tests/MediQueue.IntegrationTests/MediQueue.IntegrationTests.csproj -c Release --verbosity normal
+        run: dotnet test MediQueue.Tests/MediQueue.IntegrationTests/MediQueue.IntegrationTests.csproj -c Release --nologo -v q --logger "console;verbosity=normal"
