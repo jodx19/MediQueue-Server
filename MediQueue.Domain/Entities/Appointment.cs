@@ -175,6 +175,12 @@ public class Appointment : BaseAggregateRoot
         if (Status == AppointmentStatus.Completed || Status == AppointmentStatus.Cancelled)
             throw new InvalidAppointmentStatusException(Status.ToString(), "Reschedule");
 
+        // Domain invariant: an appointment can never be rescheduled into the past.
+        // The API validator enforces this too, but the aggregate must protect itself
+        // from any other caller (background jobs, imports, future endpoints).
+        if (newDateTime <= DateTime.UtcNow)
+            throw new DomainException("New appointment time must be in the future.", "INVALID_RESCHEDULE_DATE");
+
         var oldDateTime = ScheduledAt;
         ScheduledAt = newDateTime;
         Status = AppointmentStatus.Scheduled; // Reset to scheduled

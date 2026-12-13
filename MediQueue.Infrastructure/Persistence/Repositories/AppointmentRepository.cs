@@ -139,6 +139,9 @@ public class AppointmentRepository : IAppointmentRepository
     {
         var query = _context.Appointments
             .AsNoTracking()
+            // Include navigation properties required by DTO mapping (patient/doctor names).
+            .Include(a => a.Patient)
+            .Include(a => a.Doctor)
             .Where(a => a.PatientId == patientId)
             .OrderByDescending(a => a.ScheduledAt);
 

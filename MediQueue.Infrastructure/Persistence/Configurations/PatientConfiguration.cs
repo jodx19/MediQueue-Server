@@ -49,6 +49,8 @@ public class PatientConfiguration : IEntityTypeConfiguration<Patient>
         {
             a.ToTable("PatientAllergies");
             a.HasKey(al => al.Id);
+            // Owned-key fix: client-generated Guid keys must use ValueGeneratedNever.
+            a.Property(al => al.Id).ValueGeneratedNever();
             a.Property(al => al.Severity).HasConversion<string>();
             a.WithOwner().HasForeignKey("PatientId");
         });
@@ -57,6 +59,7 @@ public class PatientConfiguration : IEntityTypeConfiguration<Patient>
         {
             c.ToTable("PatientConditions");
             c.HasKey(cc => cc.Id);
+            c.Property(cc => cc.Id).ValueGeneratedNever();
             c.WithOwner().HasForeignKey("PatientId");
         });
 
@@ -64,6 +67,7 @@ public class PatientConfiguration : IEntityTypeConfiguration<Patient>
         {
             m.ToTable("PatientMedications");
             m.HasKey(cm => cm.Id);
+            m.Property(cm => cm.Id).ValueGeneratedNever();
             m.WithOwner().HasForeignKey("PatientId");
         });
     }

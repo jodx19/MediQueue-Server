@@ -75,6 +75,8 @@ public class ClinicalVisitRepository : IClinicalVisitRepository
     public async Task<PagedResult<ClinicalVisit>> GetPatientHistoryAsync(Guid patientId, int page, int size)
     {
         var query = _context.ClinicalVisits
+            // Include doctor so summary DTOs map the display name instead of raw DoctorId.
+            .Include(v => v.Doctor)
             .Where(v => v.PatientId == patientId)
             .OrderByDescending(v => v.VisitDate);
 
@@ -94,7 +96,12 @@ public class ClinicalVisitRepository : IClinicalVisitRepository
 
     public async Task UpdateAsync(ClinicalVisit visit)
     {
-        _context.ClinicalVisits.Update(visit);
+        // Only attach when detached; calling Update() on a tracked aggregate marks
+        // newly added owned children (e.g. Prescriptions) as Modified instead of Added.
+        if (_context.Entry(visit).State == EntityState.Detached)
+        {
+            _context.ClinicalVisits.Update(visit);
+        }
         await Task.CompletedTask;
     }
 }

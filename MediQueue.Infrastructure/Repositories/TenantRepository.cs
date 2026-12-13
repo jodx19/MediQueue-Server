@@ -55,6 +55,8 @@ public class TenantRepository : ITenantRepository
         CancellationToken ct = default)
         => await _context.Tenants
             .IgnoreQueryFilters()
+            // Deterministic order so callers do not depend on physical row order.
+            .OrderBy(t => t.CreatedAt)
             .AsNoTracking()
             .ToListAsync(ct);
 }

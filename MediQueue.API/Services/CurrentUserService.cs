@@ -8,10 +8,12 @@ namespace MediQueue.API.Services;
 public class CurrentUserService : ICurrentUserService
 {
     private readonly IHttpContextAccessor _httpContextAccessor;
+    private readonly ITenantContext _tenantContext;
 
-    public CurrentUserService(IHttpContextAccessor httpContextAccessor)
+    public CurrentUserService(IHttpContextAccessor httpContextAccessor, ITenantContext tenantContext)
     {
         _httpContextAccessor = httpContextAccessor;
+        _tenantContext = tenantContext;
     }
 
     public Guid? UserId
@@ -27,8 +29,16 @@ public class CurrentUserService : ICurrentUserService
     {
         get
         {
-            var claim = _httpContextAccessor.HttpContext?.User?.FindFirstValue("TenantId");
-            return Guid.TryParse(claim, out var id) ? id : Guid.Empty;
+            // Authenticated requests carry the tenant in the JWT — the token is
+            // the source of truth and wins over the host-resolved fallback.
+            var user = _httpContextAccessor.HttpContext?.User;
+            var claim = user?.FindFirstValue("TenantId") ?? user?.FindFirstValue("tenantId");
+            if (Guid.TryParse(claim, out var id))
+                return id;
+
+            // Anonymous flows (or tokens without a TenantId claim) fall back to
+            // the tenant resolved by TenantResolutionMiddleware.
+            return _tenantContext?.TenantId ?? Guid.Empty;
         }
     }
 

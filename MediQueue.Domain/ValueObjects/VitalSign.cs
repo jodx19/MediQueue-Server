@@ -12,27 +12,29 @@ public sealed class VitalSign : IEquatable<VitalSign>
     /// <summary>
     /// Gets the type of vital sign.
     /// </summary>
-    public VitalSignType Type { get; }
+    // Writable setters required for EF Core JSON-column mapping (ToJson) —
+    // get-only properties are silently dropped from the stored JSON document.
+    public VitalSignType Type { get; set; }
 
     /// <summary>
     /// Gets the measured value.
     /// </summary>
-    public decimal Value { get; }
+    public decimal Value { get; set; }
 
     /// <summary>
     /// Gets the unit of measurement.
     /// </summary>
-    public string Unit { get; }
+    public string Unit { get; set; }
 
     /// <summary>
     /// Gets the date and time when the measurement was taken.
     /// </summary>
-    public DateTime MeasuredAt { get; }
+    public DateTime MeasuredAt { get; set; }
 
     /// <summary>
     /// Gets a value indicating whether the measurement is outside normal ranges.
     /// </summary>
-    public bool IsAbnormal { get; }
+    public bool IsAbnormal { get; set; }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="VitalSign"/> class.
