@@ -5,6 +5,8 @@ using System.Threading.Tasks;
 using FluentValidation;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
+using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Exceptions;
 using MediQueue.Domain.Interfaces;
 using MediQueue.Domain.ValueObjects;
@@ -33,10 +35,17 @@ public class UpdateDoctorCommandValidator : AbstractValidator<UpdateDoctorComman
 public class UpdateDoctorCommandHandler : IRequestHandler<UpdateDoctorCommand, Result>
 {
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public UpdateDoctorCommandHandler(IUnitOfWork unitOfWork)
+    public UpdateDoctorCommandHandler(
+        IUnitOfWork unitOfWork,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result> Handle(UpdateDoctorCommand request, CancellationToken cancellationToken)
@@ -61,6 +70,10 @@ public class UpdateDoctorCommandHandler : IRequestHandler<UpdateDoctorCommand, R
 
             await _unitOfWork.Doctors.UpdateAsync(doctor);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(doctor.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateDoctorsBySpecialtyAsync(tenantId);
+            await _cacheService.InvalidateDoctorAvailabilityForDoctorAsync(tenantId, doctor.Id);
 
             return Result.Success();
         }

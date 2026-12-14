@@ -9,6 +9,7 @@ using MediQueue.Domain.Events;
 using MediQueue.Domain.Interfaces;
 
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
 
 namespace MediQueue.Application.Appointments.EventHandlers;
 
@@ -76,6 +77,7 @@ public class AppointmentCancelledEventHandler : INotificationHandler<DomainEvent
     private readonly ISchedulerService _schedulerService;
     private readonly ICacheService _cacheService;
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICurrentUserService _currentUser;
     private readonly ILogger<AppointmentCancelledEventHandler> _logger;
 
     public AppointmentCancelledEventHandler(
@@ -83,12 +85,14 @@ public class AppointmentCancelledEventHandler : INotificationHandler<DomainEvent
         ISchedulerService schedulerService,
         ICacheService cacheService,
         IUnitOfWork unitOfWork,
+        ICurrentUserService currentUser,
         ILogger<AppointmentCancelledEventHandler> logger)
     {
         _smsService = smsService;
         _schedulerService = schedulerService;
         _cacheService = cacheService;
         _unitOfWork = unitOfWork;
+        _currentUser = currentUser;
         _logger = logger;
     }
 
@@ -105,6 +109,9 @@ public class AppointmentCancelledEventHandler : INotificationHandler<DomainEvent
         }
         else
         {
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateAppointmentCachesAsync(tenantId, appointment.DoctorId, appointment.ScheduledAt);
+
             var patient = await _unitOfWork.Patients.GetByIdAsync(appointment.PatientId);
             if (patient is null || string.IsNullOrEmpty(patient.ContactInfo?.Phone))
             {
@@ -120,10 +127,6 @@ public class AppointmentCancelledEventHandler : INotificationHandler<DomainEvent
         }
 
         _ = _schedulerService.CancelReminderAsync(domainEvent.AppointmentId.ToString());
-
-        _ = _cacheService.RemoveByPrefixAsync("availability:");
-
-        await Task.CompletedTask;
     }
 }
 
@@ -133,6 +136,7 @@ public class AppointmentRescheduledEventHandler : INotificationHandler<DomainEve
     private readonly ISchedulerService _schedulerService;
     private readonly ICacheService _cacheService;
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICurrentUserService _currentUser;
     private readonly ILogger<AppointmentRescheduledEventHandler> _logger;
 
     public AppointmentRescheduledEventHandler(
@@ -140,12 +144,14 @@ public class AppointmentRescheduledEventHandler : INotificationHandler<DomainEve
         ISchedulerService schedulerService,
         ICacheService cacheService,
         IUnitOfWork unitOfWork,
+        ICurrentUserService currentUser,
         ILogger<AppointmentRescheduledEventHandler> logger)
     {
         _smsService = smsService;
         _schedulerService = schedulerService;
         _cacheService = cacheService;
         _unitOfWork = unitOfWork;
+        _currentUser = currentUser;
         _logger = logger;
     }
 
@@ -155,6 +161,13 @@ public class AppointmentRescheduledEventHandler : INotificationHandler<DomainEve
         
         var appointment = await _unitOfWork.Appointments.GetByIdAsync(domainEvent.AppointmentId);
         if (appointment is null) return;
+
+        var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
+        await _cacheService.InvalidateRescheduledAppointmentCachesAsync(
+            tenantId,
+            appointment.DoctorId,
+            domainEvent.OldDateTime,
+            domainEvent.NewDateTime);
         
         var patient = await _unitOfWork.Patients.GetByIdAsync(appointment.PatientId);
         var doctor = await _unitOfWork.Doctors.GetByIdAsync(appointment.DoctorId);
@@ -177,10 +190,6 @@ public class AppointmentRescheduledEventHandler : INotificationHandler<DomainEve
         {
             _ = _schedulerService.ScheduleReminderAsync(domainEvent.AppointmentId, reminderTime);
         }
-
-        _ = _cacheService.RemoveByPrefixAsync("availability:");
-
-        await Task.CompletedTask;
     }
 }
 

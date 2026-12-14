@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using AutoMapper;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
 using MediQueue.Application.Interfaces;
 using MediQueue.Application.Doctors.DTOs;
 using MediQueue.Domain.Interfaces;
@@ -19,22 +20,65 @@ public class GetDoctorAvailabilityQueryHandler : IRequestHandler<GetDoctorAvaila
     private readonly IUnitOfWork _unitOfWork;
     private readonly IMapper _mapper;
     private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public GetDoctorAvailabilityQueryHandler(IUnitOfWork unitOfWork, IMapper mapper, ICacheService cacheService)
+    public GetDoctorAvailabilityQueryHandler(
+        IUnitOfWork unitOfWork,
+        IMapper mapper,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
         _mapper = mapper;
         _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result<DoctorAvailabilityDto>> Handle(GetDoctorAvailabilityQuery request, CancellationToken cancellationToken)
     {
-        var cacheKey = $"availability:{request.DoctorId}:{request.Date:yyyy-MM-dd}";
-        
-        var cachedResult = await _cacheService.GetAsync<DoctorAvailabilityDto>(cacheKey);
-        if (cachedResult != null)
+        var targetDate = request.Date.Date;
+
+        var hasDoctorGenKey = TenantScopedCacheKeys.TryDoctorAvailabilityDoctorGenerationKey(
+            _currentUser.TenantId,
+            request.DoctorId,
+            out var doctorGenerationKey);
+
+        var dateGenerationKey = string.Empty;
+        var hasDateGenKey = hasDoctorGenKey && TenantScopedCacheKeys.TryDoctorAvailabilityDateGenerationKey(
+            _currentUser.TenantId,
+            request.DoctorId,
+            targetDate,
+            out dateGenerationKey);
+
+        string? doctorGeneration = null;
+        string? dateGeneration = null;
+        if (hasDateGenKey)
         {
-            return Result<DoctorAvailabilityDto>.Success(cachedResult);
+            doctorGeneration = await _cacheService.TryGetActiveGenerationAsync(doctorGenerationKey);
+            if (doctorGeneration != null)
+            {
+                dateGeneration = await _cacheService.TryGetActiveGenerationAsync(dateGenerationKey);
+            }
+        }
+
+        var cacheKey = string.Empty;
+        var hasCacheKey = doctorGeneration != null
+            && dateGeneration != null
+            && TenantScopedCacheKeys.TryDoctorAvailability(
+                _currentUser.TenantId,
+                request.DoctorId,
+                targetDate,
+                doctorGeneration,
+                dateGeneration,
+                out cacheKey);
+
+        if (hasCacheKey)
+        {
+            var cachedResult = await _cacheService.GetAsync<DoctorAvailabilityDto>(cacheKey);
+            if (cachedResult != null)
+            {
+                return Result<DoctorAvailabilityDto>.Success(cachedResult);
+            }
         }
 
         var doctor = await _unitOfWork.Doctors.GetByIdAsync(request.DoctorId);
@@ -43,7 +87,6 @@ public class GetDoctorAvailabilityQueryHandler : IRequestHandler<GetDoctorAvaila
             return Result<DoctorAvailabilityDto>.Failure($"Doctor with ID '{request.DoctorId}' was not found.");
         }
 
-        var targetDate = request.Date.Date;
         var dayOfWeek = targetDate.DayOfWeek;
 
         var shift = doctor.WorkingShifts.FirstOrDefault(s => s.DayOfWeek == dayOfWeek);
@@ -86,7 +129,17 @@ public class GetDoctorAvailabilityQueryHandler : IRequestHandler<GetDoctorAvaila
             Slots = availableSlots
         };
 
-        await _cacheService.SetAsync(cacheKey, resultDto, TimeSpan.FromMinutes(5));
+        if (hasCacheKey)
+        {
+            await _cacheService.SetIfGenerationsMatchAsync(
+                doctorGenerationKey,
+                doctorGeneration!,
+                dateGenerationKey,
+                dateGeneration!,
+                cacheKey,
+                resultDto,
+                TimeSpan.FromMinutes(5));
+        }
 
         return Result<DoctorAvailabilityDto>.Success(resultDto);
     }

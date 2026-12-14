@@ -47,6 +47,8 @@ public class DoctorConfiguration : IEntityTypeConfiguration<Doctor>
         {
             q.ToTable("DoctorQualifications");
             q.HasKey(dq => dq.Id);
+            // Owned-key fix: client-generated Guid keys must use ValueGeneratedNever.
+            q.Property(dq => dq.Id).ValueGeneratedNever();
             q.WithOwner().HasForeignKey("DoctorId");
         });
 

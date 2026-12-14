@@ -7,6 +7,7 @@ using FluentValidation;
 using MediatR;
 using MediQueue.Application.Auth.DTOs;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
 using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Entities;
 using MediQueue.Domain.Enums;
@@ -43,11 +44,19 @@ public class RegisterCommandHandler : IRequestHandler<RegisterCommand, Result<(b
 {
     private readonly IUnitOfWork _unitOfWork;
     private readonly IPasswordHasher<AppUser> _passwordHasher;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public RegisterCommandHandler(IUnitOfWork unitOfWork, IPasswordHasher<AppUser> passwordHasher)
+    public RegisterCommandHandler(
+        IUnitOfWork unitOfWork,
+        IPasswordHasher<AppUser> passwordHasher,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
         _passwordHasher = passwordHasher;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result<(bool Success, string UserId, string VerificationToken)>> Handle(RegisterCommand request, CancellationToken cancellationToken)
@@ -58,6 +67,9 @@ public class RegisterCommandHandler : IRequestHandler<RegisterCommand, Result<(b
 
         var existingEmail = await _unitOfWork.Users.GetByEmailAsync(request.Email);
         if (existingEmail != null) return Result<(bool, string, string)>.Failure("Email already exists.");
+
+        UserRole registeredRole = UserRole.Patient;
+        Guid registeredTenantId = Guid.Empty;
 
         try
         {
@@ -72,6 +84,7 @@ public class RegisterCommandHandler : IRequestHandler<RegisterCommand, Result<(b
                     {
                         userRole = parsedRole;
                     }
+                    registeredRole = userRole;
 
                     // 2. Create AppUser
                     var user = AppUser.Create(
@@ -111,6 +124,7 @@ public class RegisterCommandHandler : IRequestHandler<RegisterCommand, Result<(b
 
                         await _unitOfWork.Patients.AddAsync(patient);
                         await _unitOfWork.SaveChangesAsync(cancellationToken);
+                        registeredTenantId = patient.TenantId;
 
                         // 4. Link User to Patient
                         user.LinkToPatient(patient.Id);
@@ -129,6 +143,7 @@ public class RegisterCommandHandler : IRequestHandler<RegisterCommand, Result<(b
                             
                         await _unitOfWork.Doctors.AddAsync(doc);
                         await _unitOfWork.SaveChangesAsync(cancellationToken);
+                        registeredTenantId = doc.TenantId;
 
                         user.GetType().GetProperty("DoctorId")?.SetValue(user, doc.Id);
                         await _unitOfWork.Users.UpdateAsync(user);
@@ -143,6 +158,16 @@ public class RegisterCommandHandler : IRequestHandler<RegisterCommand, Result<(b
                     throw; // Re-throw to let ExecutionStrategy handle it or catch it outside
                 }
             });
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(registeredTenantId, _currentUser.TenantId);
+            if (registeredRole == UserRole.Patient)
+            {
+                await _cacheService.InvalidatePatientSearchAsync(tenantId);
+            }
+            else if (registeredRole == UserRole.Doctor)
+            {
+                await _cacheService.InvalidateDoctorsBySpecialtyAsync(tenantId);
+            }
 
             // Surface the userId & token so the controller can dispatch the verification email
             var createdUser = await _unitOfWork.Users.GetByEmailAsync(request.Email);

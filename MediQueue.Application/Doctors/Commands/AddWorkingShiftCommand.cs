@@ -6,6 +6,8 @@ using System.Threading.Tasks;
 using FluentValidation;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
+using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Exceptions;
 using MediQueue.Domain.Interfaces;
 using MediQueue.Domain.ValueObjects;
@@ -34,10 +36,17 @@ public class AddWorkingShiftCommandValidator : AbstractValidator<AddWorkingShift
 public class AddWorkingShiftCommandHandler : IRequestHandler<AddWorkingShiftCommand, Result>
 {
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public AddWorkingShiftCommandHandler(IUnitOfWork unitOfWork)
+    public AddWorkingShiftCommandHandler(
+        IUnitOfWork unitOfWork,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result> Handle(AddWorkingShiftCommand request, CancellationToken cancellationToken)
@@ -66,6 +75,9 @@ public class AddWorkingShiftCommandHandler : IRequestHandler<AddWorkingShiftComm
 
             await _unitOfWork.Doctors.UpdateAsync(doctor);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(doctor.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateDoctorAvailabilityForDoctorAsync(tenantId, doctor.Id);
 
             return Result.Success();
         }

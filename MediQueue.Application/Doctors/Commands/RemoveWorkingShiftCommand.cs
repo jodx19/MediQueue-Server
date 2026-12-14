@@ -4,6 +4,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
+using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Exceptions;
 using MediQueue.Domain.Interfaces;
 
@@ -14,10 +16,17 @@ public record RemoveWorkingShiftCommand(Guid DoctorId, DayOfWeek DayOfWeek) : IC
 public class RemoveWorkingShiftCommandHandler : IRequestHandler<RemoveWorkingShiftCommand, Result>
 {
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public RemoveWorkingShiftCommandHandler(IUnitOfWork unitOfWork)
+    public RemoveWorkingShiftCommandHandler(
+        IUnitOfWork unitOfWork,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result> Handle(RemoveWorkingShiftCommand request, CancellationToken cancellationToken)
@@ -34,6 +43,9 @@ public class RemoveWorkingShiftCommandHandler : IRequestHandler<RemoveWorkingShi
 
             await _unitOfWork.Doctors.UpdateAsync(doctor);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(doctor.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateDoctorAvailabilityForDoctorAsync(tenantId, doctor.Id);
 
             return Result.Success();
         }

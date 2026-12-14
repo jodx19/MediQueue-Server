@@ -1,6 +1,7 @@
 // e:\ITI\MY-Projects\MediQueue EMR Clinic System\MediQueue.Server\MediQueue.Application\Common\PagedResult.cs
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 
 namespace MediQueue.Application.Common;
 
@@ -13,13 +14,14 @@ public class PagedResult<T>
     public int TotalCount { get; }
     public int PageNumber { get; }
     public int PageSize { get; }
-    public int TotalPages => (int)Math.Ceiling(TotalCount / (double)PageSize);
+    public int TotalPages => PageSize > 0 ? (int)Math.Ceiling(TotalCount / (double)PageSize) : 0;
     public bool HasNextPage => PageNumber < TotalPages;
     public bool HasPreviousPage => PageNumber > 1;
 
-    private PagedResult(List<T> items, int totalCount, int pageNumber, int pageSize)
+    [JsonConstructor]
+    public PagedResult(List<T> items, int totalCount, int pageNumber, int pageSize)
     {
-        Items = items;
+        Items = items ?? [];
         TotalCount = totalCount;
         PageNumber = pageNumber;
         PageSize = pageSize;

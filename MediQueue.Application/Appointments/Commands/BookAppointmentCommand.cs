@@ -6,6 +6,7 @@ using AutoMapper;
 using FluentValidation;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
 using MediQueue.Application.Interfaces;
 using MediQueue.Application.Appointments.DTOs;
 using MediQueue.Domain.Entities;
@@ -47,12 +48,18 @@ public class BookAppointmentCommandHandler : IRequestHandler<BookAppointmentComm
     private readonly IUnitOfWork _unitOfWork;
     private readonly IMapper _mapper;
     private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public BookAppointmentCommandHandler(IUnitOfWork unitOfWork, IMapper mapper, ICacheService cacheService)
+    public BookAppointmentCommandHandler(
+        IUnitOfWork unitOfWork,
+        IMapper mapper,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
         _mapper = mapper;
         _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result<AppointmentDto>> Handle(BookAppointmentCommand request, CancellationToken cancellationToken)
@@ -101,8 +108,9 @@ public class BookAppointmentCommandHandler : IRequestHandler<BookAppointmentComm
             await _unitOfWork.Appointments.AddAsync(appointment);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
 
-            // Invalidate availability cache
-            await _cacheService.RemoveAsync($"availability:{request.DoctorId}:{request.ScheduledAt:yyyy-MM-dd}");
+            // Invalidate tenant-scoped availability and today's appointments caches
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateAppointmentCachesAsync(tenantId, request.DoctorId, request.ScheduledAt);
 
             var dto = _mapper.Map<AppointmentDto>(appointment);
             return Result<AppointmentDto>.Success(dto);

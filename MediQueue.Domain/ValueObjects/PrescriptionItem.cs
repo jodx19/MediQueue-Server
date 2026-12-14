@@ -8,15 +8,19 @@ namespace MediQueue.Domain.ValueObjects;
 /// </summary>
 public sealed class PrescriptionItem : IEquatable<PrescriptionItem>
 {
-    public string MedicationName { get; }
-    public string? GenericName { get; }
-    public string Dosage { get; }
-    public string Form { get; }
-    public string Frequency { get; }
-    public string Duration { get; }
-    public int Quantity { get; }
-    public string? Instructions { get; }
-    public int Refills { get; }
+    // { get; private set; } — getter-ONLY properties are invisible to EF Core
+    // owned-type mapping (no setter, no discoverable backing field), so every
+    // column was silently dropped and PrescriptionItems ended up with only
+    // (Id, PrescriptionId).
+    public string MedicationName { get; private set; }
+    public string? GenericName { get; private set; }
+    public string Dosage { get; private set; }
+    public string Form { get; private set; }
+    public string Frequency { get; private set; }
+    public string Duration { get; private set; }
+    public int Quantity { get; private set; }
+    public string? Instructions { get; private set; }
+    public int Refills { get; private set; }
 
     public PrescriptionItem(
         string medicationName, 

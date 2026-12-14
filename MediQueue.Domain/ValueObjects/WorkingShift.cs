@@ -12,27 +12,29 @@ public sealed class WorkingShift : IEquatable<WorkingShift>
     /// <summary>
     /// Gets the day of the week for this shift.
     /// </summary>
-    public DayOfWeek DayOfWeek { get; }
+    // Writable setters are required for EF Core JSON-column mapping (ToJson):
+    // get-only properties are silently excluded from the stored JSON document.
+    public DayOfWeek DayOfWeek { get; set; }
 
     /// <summary>
     /// Gets the start time of the shift.
     /// </summary>
-    public TimeOnly StartTime { get; }
+    public TimeOnly StartTime { get; set; }
 
     /// <summary>
     /// Gets the end time of the shift.
     /// </summary>
-    public TimeOnly EndTime { get; }
+    public TimeOnly EndTime { get; set; }
 
     /// <summary>
     /// Gets the duration of each slot in minutes. Default is 20.
     /// </summary>
-    public int SlotDurationMinutes { get; }
+    public int SlotDurationMinutes { get; set; }
 
     /// <summary>
     /// Gets the maximum number of patients allowed per slot. Default is 1.
     /// </summary>
-    public int MaxPatientsPerSlot { get; }
+    public int MaxPatientsPerSlot { get; set; }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WorkingShift"/> class.

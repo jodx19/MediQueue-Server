@@ -63,6 +63,9 @@ public class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
         {
             i.ToTable("InvoiceItems");
             i.HasKey(ii => ii.Id);
+            // Client-generated Guid keys (BaseEntity ctor): ValueGeneratedNever prevents
+            // EF from treating new owned children as Modified (UPDATE instead of INSERT).
+            i.Property(ii => ii.Id).ValueGeneratedNever();
 
             i.OwnsOne(ii => ii.UnitPrice, m =>
             {
@@ -78,6 +81,7 @@ public class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
         {
             p.ToTable("InvoicePayments");
             p.HasKey(ip => ip.Id);
+            p.Property(ip => ip.Id).ValueGeneratedNever();
 
             p.Property(ip => ip.Method)
                 .HasConversion(

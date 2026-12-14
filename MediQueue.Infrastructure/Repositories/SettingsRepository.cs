@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using MediQueue.Application.Interfaces;
 using MediQueue.Application.Settings.Dtos;
+using MediQueue.Domain.Interfaces;
 using MediQueue.Infrastructure.Persistence.Context;
 using MediQueue.Infrastructure.Persistence.Entities;
 
@@ -14,63 +15,67 @@ public class SettingsRepository : ISettingsRepository
 {
     private readonly ClinicDbContext _context;
     private readonly ITenantContext _tenantContext;
+    private readonly ICurrentUserService _currentUser;
+    private readonly ITenantRepository _tenantRepository;
 
     public SettingsRepository(
         ClinicDbContext context,
-        ITenantContext tenantContext)
+        ITenantContext tenantContext,
+        ICurrentUserService currentUser,
+        ITenantRepository tenantRepository)
     {
         _context = context;
         _tenantContext = tenantContext;
+        _currentUser = currentUser;
+        _tenantRepository = tenantRepository;
     }
 
-    public async Task<ClinicSettingsDto> GetSettingsAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// JWT TenantId wins (same rule as CurrentUserService and EffectiveTenantId):
+    /// the middleware-resolved tenant points at the host's tenant, which is not
+    /// necessarily the authenticated caller's tenant.
+    /// </summary>
+    private Guid EffectiveTenantId()
     {
-        var tenantId = _tenantContext.TenantId;
+        var currentTenant = _currentUser.TenantId;
+        return currentTenant != Guid.Empty ? currentTenant : _tenantContext.TenantId;
+    }
+
+    private async Task<ClinicSettings> GetOrCreateAsync(CancellationToken cancellationToken)
+    {
+        var tenantId = EffectiveTenantId();
         var settings = await _context.ClinicSettings
             .Where(s => s.TenantId == tenantId)
             .FirstOrDefaultAsync(cancellationToken);
 
-        if (settings == null)
-        {
-            settings = new ClinicSettings
-            {
-                ClinicName = "MediQueue Dental Clinic",
-                ClinicPhone = "01000000000",
-                ClinicEmail = "info@mediqueue.com",
-                Currency = "EGP",
-                TimeZone = "Egypt Standard Time",
-                AllowOnlineBooking = true,
-                TenantId = tenantId
-            };
-            _context.ClinicSettings.Add(settings);
-            await _context.SaveChangesAsync(cancellationToken);
-        }
+        if (settings != null) return settings;
 
+        // Seed defaults using the provisioned tenant's actual name when available.
+        var tenant = await _tenantRepository.GetByIdAsync(tenantId, cancellationToken);
+        settings = new ClinicSettings
+        {
+            ClinicName = tenant?.Name ?? "MediQueue Dental Clinic",
+            ClinicPhone = "01000000000",
+            ClinicEmail = "info@mediqueue.com",
+            Currency = "EGP",
+            TimeZone = "Egypt Standard Time",
+            AllowOnlineBooking = true,
+            TenantId = tenantId
+        };
+        _context.ClinicSettings.Add(settings);
+        await _context.SaveChangesAsync(cancellationToken);
+        return settings;
+    }
+
+    public async Task<ClinicSettingsDto> GetSettingsAsync(CancellationToken cancellationToken)
+    {
+        var settings = await GetOrCreateAsync(cancellationToken);
         return MapToDto(settings);
     }
 
     public async Task<ClinicSettingsDto> UpdateSettingsAsync(ClinicSettingsDto dto, CancellationToken cancellationToken)
     {
-        var tenantId = _tenantContext.TenantId;
-        var settings = await _context.ClinicSettings
-            .Where(s => s.TenantId == tenantId)
-            .FirstOrDefaultAsync(cancellationToken);
-
-        if (settings == null)
-        {
-            settings = new ClinicSettings
-            {
-                ClinicName = "MediQueue Dental Clinic",
-                ClinicPhone = "01000000000",
-                ClinicEmail = "info@mediqueue.com",
-                Currency = "EGP",
-                TimeZone = "Egypt Standard Time",
-                AllowOnlineBooking = true,
-                TenantId = tenantId
-            };
-            _context.ClinicSettings.Add(settings);
-            await _context.SaveChangesAsync(cancellationToken);
-        }
+        var settings = await GetOrCreateAsync(cancellationToken);
 
         settings.ClinicName = dto.ClinicName;
         settings.ClinicPhone = dto.ClinicPhone;

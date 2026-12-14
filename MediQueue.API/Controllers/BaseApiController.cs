@@ -85,6 +85,18 @@ public abstract class BaseApiController : ControllerBase
         }
     }
 
+    /// <summary>
+    /// The tenant that owns the data this request writes/reads: delegates to
+    /// <see cref="MediQueue.Application.Interfaces.ICurrentUserService.TenantId"/>
+    /// (JWT TenantId claim when present, falling back to the middleware-resolved
+    /// tenant context for anonymous requests). Single source of truth for
+    /// controllers and quota checks.
+    /// </summary>
+    protected Guid EffectiveTenantId =>
+        HttpContext.RequestServices
+            .GetRequiredService<MediQueue.Application.Interfaces.ICurrentUserService>()
+            .TenantId;
+
     protected bool IsStaff => User.IsInRole("Admin") || User.IsInRole("Doctor") || User.IsInRole("Receptionist") || User.IsInRole("SuperAdmin");
     protected bool IsPatient => User.IsInRole("Patient");
 }

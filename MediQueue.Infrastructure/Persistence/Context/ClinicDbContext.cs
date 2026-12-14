@@ -162,6 +162,12 @@ public class ClinicDbContext : DbContext
             .SelectMany(e => e.DomainEvents)
             .ToList();
 
+        // Clear BEFORE dispatching. Event handlers may call SaveChangesAsync
+        // themselves (e.g. to persist an in-app notification); if the events
+        // were still attached to the tracked entities, that nested save would
+        // re-publish the same event and recurse until the request is cancelled.
+        entitiesWithEvents.ForEach(e => e.ClearDomainEvents());
+
         var result = await base.SaveChangesAsync(cancellationToken);
 
         // Dispatch events
@@ -174,8 +180,6 @@ public class ClinicDbContext : DbContext
                 await _mediator.Publish(notification, cancellationToken);
             }
         }
-        
-        entitiesWithEvents.ForEach(e => e.ClearDomainEvents());
 
         return result;
     }

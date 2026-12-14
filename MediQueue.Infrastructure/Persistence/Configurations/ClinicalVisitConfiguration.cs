@@ -41,6 +41,9 @@ public class ClinicalVisitConfiguration : IEntityTypeConfiguration<ClinicalVisit
         {
             d.ToTable("VisitDiagnoses");
             d.HasKey(vd => vd.Id);
+            // Domain assigns Id = Guid.NewGuid() in entity ctor; ValueGeneratedNever
+            // ensures EF inserts newly added children instead of issuing UPDATE.
+            d.Property(vd => vd.Id).ValueGeneratedNever();
             d.Property(vd => vd.Type).HasConversion<string>();
 
             d.OwnsOne(vd => vd.MedicalCode, mc =>
@@ -56,6 +59,7 @@ public class ClinicalVisitConfiguration : IEntityTypeConfiguration<ClinicalVisit
         {
             p.ToTable("VisitProcedures");
             p.HasKey(vp => vp.Id);
+            p.Property(vp => vp.Id).ValueGeneratedNever();
 
             p.OwnsOne(vp => vp.MedicalCode, mc =>
             {
@@ -76,6 +80,7 @@ public class ClinicalVisitConfiguration : IEntityTypeConfiguration<ClinicalVisit
         {
             lr.ToTable("VisitLabRequests");
             lr.HasKey(vlr => vlr.Id);
+            lr.Property(vlr => vlr.Id).ValueGeneratedNever();
             lr.Property(vlr => vlr.Status).HasConversion<string>();
             lr.WithOwner().HasForeignKey("VisitId");
         });
@@ -84,6 +89,7 @@ public class ClinicalVisitConfiguration : IEntityTypeConfiguration<ClinicalVisit
         {
             ir.ToTable("VisitImagingRequests");
             ir.HasKey(vir => vir.Id);
+            ir.Property(vir => vir.Id).ValueGeneratedNever();
             ir.Property(vir => vir.ImagingType).HasConversion<string>();
             ir.Property(vir => vir.Status).HasConversion<string>();
             ir.WithOwner().HasForeignKey("VisitId");
@@ -93,6 +99,7 @@ public class ClinicalVisitConfiguration : IEntityTypeConfiguration<ClinicalVisit
         {
             r.ToTable("VisitReferrals");
             r.HasKey(vr => vr.Id);
+            r.Property(vr => vr.Id).ValueGeneratedNever();
             r.Property(vr => vr.ReferredToSpecialty).HasConversion<string>();
             r.Property(vr => vr.Urgency).HasConversion<string>();
             r.WithOwner().HasForeignKey("VisitId");
@@ -102,6 +109,7 @@ public class ClinicalVisitConfiguration : IEntityTypeConfiguration<ClinicalVisit
         {
             p.ToTable("VisitPrescriptions");
             p.HasKey(vp => vp.Id);
+            p.Property(vp => vp.Id).ValueGeneratedNever();
             p.WithOwner().HasForeignKey("VisitId");
 
             p.OwnsMany(vp => vp.Items, pi =>

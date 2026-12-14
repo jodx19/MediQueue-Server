@@ -5,6 +5,8 @@ using System.Threading.Tasks;
 using FluentValidation;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
+using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Exceptions;
 using MediQueue.Domain.Interfaces;
 
@@ -28,10 +30,17 @@ public class RescheduleAppointmentCommandValidator : AbstractValidator<Reschedul
 public class RescheduleAppointmentCommandHandler : IRequestHandler<RescheduleAppointmentCommand, Result>
 {
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public RescheduleAppointmentCommandHandler(IUnitOfWork unitOfWork)
+    public RescheduleAppointmentCommandHandler(
+        IUnitOfWork unitOfWork,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result> Handle(RescheduleAppointmentCommand request, CancellationToken cancellationToken)
@@ -51,10 +60,18 @@ public class RescheduleAppointmentCommandHandler : IRequestHandler<RescheduleApp
                 throw new AppointmentConflictException(appointment.DoctorId, request.NewScheduledAt);
             }
 
+            var oldScheduledAt = appointment.ScheduledAt;
             appointment.Reschedule(request.NewScheduledAt);
 
             await _unitOfWork.Appointments.UpdateAsync(appointment);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateRescheduledAppointmentCachesAsync(
+                tenantId,
+                appointment.DoctorId,
+                oldScheduledAt,
+                request.NewScheduledAt);
 
             return Result.Success();
         }

@@ -5,6 +5,7 @@ using FluentValidation;
 using MediatR;
 using MediQueue.Application.Auth.DTOs;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
 using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Entities;
 using MediQueue.Domain.Interfaces;
@@ -31,20 +32,32 @@ public class PatientLoginCommandHandler : IRequestHandler<PatientLoginCommand, R
     private readonly IUnitOfWork _unitOfWork;
     private readonly ITokenService _tokenService;
     private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
     public PatientLoginCommandHandler(
         IUnitOfWork unitOfWork,
         ITokenService tokenService,
-        ICacheService cacheService)
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
         _tokenService = tokenService;
         _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result<AuthResponseDto>> Handle(PatientLoginCommand request, CancellationToken cancellationToken)
     {
-        var cacheKey = $"patient-login-attempts:{request.MRN.Trim().ToLowerInvariant()}";
+        if (_currentUser.TenantId == Guid.Empty)
+        {
+            return Result<AuthResponseDto>.Failure("Tenant context is required.");
+        }
+
+        if (!TenantScopedCacheKeys.TryPatientLoginAttempts(_currentUser.TenantId, request.MRN, out var cacheKey))
+        {
+            return Result<AuthResponseDto>.Failure("Invalid MRN or Date of Birth.");
+        }
+
         var attempts = await _cacheService.GetAsync<int>(cacheKey);
 
         if (attempts >= 5)

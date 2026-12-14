@@ -28,8 +28,11 @@ public class InvoiceRepository : IInvoiceRepository
     /// </summary>
     public async Task<Invoice?> GetByIdAsync(Guid id)
     {
+        // Tracked (no AsNoTracking): write commands load the aggregate here and rely
+        // on EF change-tracking to persist owned children without concurrency errors.
         return await _context.Invoices
-            .AsNoTracking()
+            .Include(i => i.Patient)
+            .Include(i => i.Items)
             .FirstOrDefaultAsync(i => i.Id == id);
     }
 
@@ -101,7 +104,11 @@ public class InvoiceRepository : IInvoiceRepository
 
     public async Task UpdateAsync(Invoice invoice)
     {
-        _context.Invoices.Update(invoice);
+        // Only force-attach when genuinely detached; tracked instances persist via change detection.
+        if (_context.Entry(invoice).State == EntityState.Detached)
+        {
+            _context.Invoices.Update(invoice);
+        }
         await Task.CompletedTask;
     }
 
