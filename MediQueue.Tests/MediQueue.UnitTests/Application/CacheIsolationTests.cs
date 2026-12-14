@@ -2562,7 +2562,7 @@ public class CacheIsolationTests
         dbMock.Setup(d => d.StringGetAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
             .ReturnsAsync((RedisKey k, CommandFlags _) => store.TryGetValue(k.ToString(), out var v) ? v : RedisValue.Null);
         dbMock.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
-            .ReturnsAsync((RedisKey k, CommandFlags _) => store.TryRemove(k.ToString(), out _));
+            .ReturnsAsync((RedisKey k, CommandFlags flags) => store.TryRemove(k.ToString(), out _));
 
         var muxMock = new Mock<IConnectionMultiplexer>();
         muxMock.Setup(m => m.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(dbMock.Object);
@@ -2651,7 +2651,7 @@ public class CacheIsolationTests
             appt.Start();
             var visit = ClinicalVisit.Create(appt.Id, SharedDoctorId, appt.PatientId, DateTime.UtcNow);
             visit.TenantId = TenantA;
-            visit.RecordProcedure(new MedicalCode("99213", "CPT", "Office Visit"), new Money(150m), "Done");
+            visit.AddProcedure(new MedicalCode(MedicalCodeSystem.CPT, "99213", "Office Visit"), "Office Visit", new Money(150m));
 
             var uow = new Mock<IUnitOfWork>();
             uow.Setup(u => u.ClinicalVisits.GetByIdAsync(visit.Id)).ReturnsAsync(visit);
