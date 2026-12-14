@@ -110,7 +110,7 @@ public class AppointmentCancelledEventHandler : INotificationHandler<DomainEvent
         else
         {
             var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
-            await _cacheService.InvalidateAppointmentCachesAsync(tenantId, appointment.DoctorId, appointment.ScheduledAt);
+            await _cacheService.InvalidateAppointmentCachesAsync(tenantId, appointment.DoctorId, appointment.ScheduledAt, _logger);
 
             var patient = await _unitOfWork.Patients.GetByIdAsync(appointment.PatientId);
             if (patient is null || string.IsNullOrEmpty(patient.ContactInfo?.Phone))
@@ -167,7 +167,8 @@ public class AppointmentRescheduledEventHandler : INotificationHandler<DomainEve
             tenantId,
             appointment.DoctorId,
             domainEvent.OldDateTime,
-            domainEvent.NewDateTime);
+            domainEvent.NewDateTime,
+            _logger);
         
         var patient = await _unitOfWork.Patients.GetByIdAsync(appointment.PatientId);
         var doctor = await _unitOfWork.Doctors.GetByIdAsync(appointment.DoctorId);

@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using MediatR;
 using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Entities;
+using MediQueue.Domain.Enums;
 using MediQueue.Domain.Events;
 using MediQueue.Domain.Interfaces;
 using MediQueue.Domain.ValueObjects;
@@ -57,35 +58,49 @@ public class VisitFinalizedEventHandler : INotificationHandler<DomainEventNotifi
     public async Task Handle(DomainEventNotification<VisitFinalizedEvent> notification, CancellationToken cancellationToken)
     {
         var domainEvent = notification.DomainEvent;
-        // 1. Update appointment status to Completed
         var visit = await _unitOfWork.ClinicalVisits.GetByIdAsync(domainEvent.VisitId);
         if (visit == null) return;
 
+        var appointmentUpdated = false;
+        var invoiceAdded = false;
+
+        // 1. Update appointment status to Completed (guard status for idempotency)
         var appointment = await _unitOfWork.Appointments.GetByIdAsync(visit.AppointmentId);
-        if (appointment != null)
+        if (appointment != null && appointment.Status == AppointmentStatus.InProgress)
         {
             appointment.Complete();
             await _unitOfWork.Appointments.UpdateAsync(appointment);
-
-            var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
-            await _cacheService.InvalidateTodaysAppointmentsAsync(tenantId);
+            appointmentUpdated = true;
         }
 
-        // 2. Auto-create invoice
+        // 2. Auto-create invoice when billable procedures exist
         if (visit.Procedures.Any())
         {
             var invoice = Invoice.Create(visit.PatientId, visit.AppointmentId, DateOnly.FromDateTime(DateTime.UtcNow.AddDays(7)));
-            
+
             foreach (var procedure in visit.Procedures)
             {
                 invoice.AddItem($"Procedure: {procedure.MedicalCode.Description}", 1, procedure.Fee);
             }
 
             await _unitOfWork.Invoices.AddAsync(invoice);
+            invoiceAdded = true;
+        }
+
+        // 3. Persist appointment completion and/or auto-created invoice BEFORE invalidating caches
+        if (appointmentUpdated || invoiceAdded)
+        {
             await _unitOfWork.SaveChangesAsync(cancellationToken);
         }
 
-        // 3. Send visit summary
+        // 4. Invalidate today's appointments cache only after successful persistence
+        if (appointmentUpdated && appointment != null)
+        {
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateTodaysAppointmentsAsync(tenantId);
+        }
+
+        // 5. Send visit summary
         var patient = await _unitOfWork.Patients.GetByIdAsync(visit.PatientId);
         if (patient != null && !string.IsNullOrEmpty(patient.ContactInfo.Email))
         {

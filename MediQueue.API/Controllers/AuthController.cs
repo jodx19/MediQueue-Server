@@ -19,11 +19,42 @@ public class AuthController : ControllerBase
 {
     private readonly ISender _sender;
     private readonly IEmailService _emailService;
+    private readonly ICurrentUserService _currentUser;
 
-    public AuthController(ISender sender, IEmailService emailService)
+    public AuthController(
+        ISender sender,
+        IEmailService emailService,
+        ICurrentUserService currentUser)
     {
         _sender = sender;
         _emailService = emailService;
+        _currentUser = currentUser;
+    }
+
+    /// <summary>
+    /// Returns the currently authenticated user's identity and tenant claims.
+    /// </summary>
+    [HttpGet("me")]
+    [Authorize]
+    [ProducesResponseType(typeof(CurrentUserDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    public ActionResult<CurrentUserDto> GetCurrentUser()
+    {
+        if (!_currentUser.IsAuthenticated || _currentUser.UserId is null)
+        {
+            return Unauthorized();
+        }
+
+        var dto = new CurrentUserDto(
+            UserId: _currentUser.UserId,
+            Username: User.Identity?.Name,
+            Email: _currentUser.Email,
+            Role: _currentUser.Role,
+            TenantId: _currentUser.TenantId,
+            DoctorId: _currentUser.DoctorId,
+            PatientId: _currentUser.PatientId);
+
+        return Ok(dto);
     }
 
     [HttpPost("login")]

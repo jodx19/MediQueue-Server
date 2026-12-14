@@ -1,7 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Enums;
 
@@ -354,7 +356,8 @@ public static class TenantScopedCacheKeys
     /// <summary>
     /// Writes <paramref name="value"/> only if <paramref name="generationKey"/>
     /// still matches <paramref name="expectedGeneration"/>. Prevents an in-flight
-    /// reader holding an obsolete generation from populating the active cache.
+    /// reader holding an obsolete generation from populating the active cache,
+    /// and never fails the read query if the cache write throws transiently.
     /// </summary>
     public static async Task SetIfGenerationMatchesAsync<T>(
         this ICacheService cache,
@@ -362,7 +365,8 @@ public static class TenantScopedCacheKeys
         string expectedGeneration,
         string cacheKey,
         T value,
-        TimeSpan expiry)
+        TimeSpan expiry,
+        ILogger? logger = null)
     {
         if (!IsValidGenerationToken(expectedGeneration) || string.IsNullOrEmpty(cacheKey))
             return;
@@ -371,12 +375,24 @@ public static class TenantScopedCacheKeys
         if (!string.Equals(currentGeneration, expectedGeneration, StringComparison.Ordinal))
             return;
 
-        await cache.SetAsync(cacheKey, value, expiry);
+        try
+        {
+            await cache.SetAsync(cacheKey, value, expiry);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogCacheWarning(logger, ex, "Best-effort cache population failed for key '{CacheKey}'; returning database result.", cacheKey);
+        }
     }
 
     /// <summary>
     /// Writes <paramref name="value"/> only if BOTH doctor-level and date-level
-    /// availability generations still match their expected tokens.
+    /// availability generations still match their expected tokens, and never fails
+    /// the read query if the cache write throws transiently.
     /// </summary>
     public static async Task SetIfGenerationsMatchAsync<T>(
         this ICacheService cache,
@@ -386,7 +402,8 @@ public static class TenantScopedCacheKeys
         string expectedDateGeneration,
         string cacheKey,
         T value,
-        TimeSpan expiry)
+        TimeSpan expiry,
+        ILogger? logger = null)
     {
         if (!IsValidGenerationToken(expectedDoctorGeneration)
             || !IsValidGenerationToken(expectedDateGeneration)
@@ -401,51 +418,79 @@ public static class TenantScopedCacheKeys
         if (!string.Equals(currentDateGen, expectedDateGeneration, StringComparison.Ordinal))
             return;
 
-        await cache.SetAsync(cacheKey, value, expiry);
+        try
+        {
+            await cache.SetAsync(cacheKey, value, expiry);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogCacheWarning(logger, ex, "Best-effort cache population failed for key '{CacheKey}'; returning database result.", cacheKey);
+        }
     }
 
-    // ── Tenant-scoped generation-advancing invalidation helpers ──────────────
+    // ── Tenant-scoped post-commit resilient generation-advancing helpers ──────
+    // These helpers run AFTER a database commit has already succeeded. If the
+    // cache backend fails transiently, the failure is logged as a warning and
+    // absorbed so the already-committed business transaction does not surface
+    // as a false failure to the caller. Raw ICacheService.AdvanceGenerationAsync
+    // remains strict for callers that require explicit failure propagation.
 
-    public static Task InvalidateTodaysAppointmentsAsync(this ICacheService cache, Guid tenantId)
+    public static Task InvalidateTodaysAppointmentsAsync(
+        this ICacheService cache,
+        Guid tenantId,
+        ILogger? logger = null)
         => TryTodaysAppointmentsGenerationKey(tenantId, out var genKey)
-            ? cache.AdvanceGenerationAsync(genKey)
+            ? cache.AdvanceGenerationBestEffortAsync(genKey, logger)
             : Task.CompletedTask;
 
-    public static Task InvalidateDoctorsBySpecialtyAsync(this ICacheService cache, Guid tenantId)
+    public static Task InvalidateDoctorsBySpecialtyAsync(
+        this ICacheService cache,
+        Guid tenantId,
+        ILogger? logger = null)
         => TryDoctorsBySpecialtyGenerationKey(tenantId, out var genKey)
-            ? cache.AdvanceGenerationAsync(genKey)
+            ? cache.AdvanceGenerationBestEffortAsync(genKey, logger)
             : Task.CompletedTask;
 
-    public static Task InvalidatePatientSearchAsync(this ICacheService cache, Guid tenantId)
+    public static Task InvalidatePatientSearchAsync(
+        this ICacheService cache,
+        Guid tenantId,
+        ILogger? logger = null)
         => TryPatientSearchGenerationKey(tenantId, out var genKey)
-            ? cache.AdvanceGenerationAsync(genKey)
+            ? cache.AdvanceGenerationBestEffortAsync(genKey, logger)
             : Task.CompletedTask;
 
     public static Task InvalidateDoctorAvailabilityAsync(
         this ICacheService cache,
         Guid tenantId,
         Guid doctorId,
-        DateTime date)
+        DateTime date,
+        ILogger? logger = null)
         => TryDoctorAvailabilityDateGenerationKey(tenantId, doctorId, date, out var genKey)
-            ? cache.AdvanceGenerationAsync(genKey)
+            ? cache.AdvanceGenerationBestEffortAsync(genKey, logger)
             : Task.CompletedTask;
 
     public static Task InvalidateDoctorAvailabilityForDoctorAsync(
         this ICacheService cache,
         Guid tenantId,
-        Guid doctorId)
+        Guid doctorId,
+        ILogger? logger = null)
         => TryDoctorAvailabilityDoctorGenerationKey(tenantId, doctorId, out var genKey)
-            ? cache.AdvanceGenerationAsync(genKey)
+            ? cache.AdvanceGenerationBestEffortAsync(genKey, logger)
             : Task.CompletedTask;
 
     public static async Task InvalidateAppointmentCachesAsync(
         this ICacheService cache,
         Guid tenantId,
         Guid doctorId,
-        DateTime scheduledAt)
+        DateTime scheduledAt,
+        ILogger? logger = null)
     {
-        await cache.InvalidateDoctorAvailabilityAsync(tenantId, doctorId, scheduledAt);
-        await cache.InvalidateTodaysAppointmentsAsync(tenantId);
+        await cache.InvalidateDoctorAvailabilityAsync(tenantId, doctorId, scheduledAt, logger);
+        await cache.InvalidateTodaysAppointmentsAsync(tenantId, logger);
     }
 
     public static async Task InvalidateRescheduledAppointmentCachesAsync(
@@ -453,13 +498,49 @@ public static class TenantScopedCacheKeys
         Guid tenantId,
         Guid doctorId,
         DateTime oldScheduledAt,
-        DateTime newScheduledAt)
+        DateTime newScheduledAt,
+        ILogger? logger = null)
     {
-        await cache.InvalidateDoctorAvailabilityAsync(tenantId, doctorId, oldScheduledAt);
+        await cache.InvalidateDoctorAvailabilityAsync(tenantId, doctorId, oldScheduledAt, logger);
         if (newScheduledAt.Date != oldScheduledAt.Date)
         {
-            await cache.InvalidateDoctorAvailabilityAsync(tenantId, doctorId, newScheduledAt);
+            await cache.InvalidateDoctorAvailabilityAsync(tenantId, doctorId, newScheduledAt, logger);
         }
-        await cache.InvalidateTodaysAppointmentsAsync(tenantId);
+        await cache.InvalidateTodaysAppointmentsAsync(tenantId, logger);
+    }
+
+    private static async Task AdvanceGenerationBestEffortAsync(
+        this ICacheService cache,
+        string generationKey,
+        ILogger? logger)
+    {
+        try
+        {
+            await cache.AdvanceGenerationAsync(generationKey);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogCacheWarning(
+                logger,
+                ex,
+                "Post-commit cache generation invalidation failed for '{GenerationKey}'; database commit remains valid and stale entries will expire by TTL.",
+                generationKey);
+        }
+    }
+
+    private static void LogCacheWarning(ILogger? logger, Exception ex, string messageTemplate, string key)
+    {
+        if (logger is not null)
+        {
+            logger.LogWarning(ex, messageTemplate, key);
+        }
+        else
+        {
+            Trace.TraceWarning($"[MediQueue.Cache] {messageTemplate.Replace("{GenerationKey}", key).Replace("{CacheKey}", key)} Exception: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 }
