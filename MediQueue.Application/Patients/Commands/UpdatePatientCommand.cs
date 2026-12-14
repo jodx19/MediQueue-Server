@@ -6,6 +6,8 @@ using AutoMapper;
 using FluentValidation;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
+using MediQueue.Application.Interfaces;
 using MediQueue.Application.Patients.DTOs;
 using MediQueue.Domain.Exceptions;
 using MediQueue.Domain.Interfaces;
@@ -35,11 +37,19 @@ public class UpdatePatientCommandHandler : IRequestHandler<UpdatePatientCommand,
 {
     private readonly IUnitOfWork _unitOfWork;
     private readonly IMapper _mapper;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public UpdatePatientCommandHandler(IUnitOfWork unitOfWork, IMapper mapper)
+    public UpdatePatientCommandHandler(
+        IUnitOfWork unitOfWork,
+        IMapper mapper,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
         _mapper = mapper;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result<PatientDto>> Handle(UpdatePatientCommand request, CancellationToken cancellationToken)
@@ -57,6 +67,9 @@ public class UpdatePatientCommandHandler : IRequestHandler<UpdatePatientCommand,
 
             await _unitOfWork.Patients.UpdateAsync(patient);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(patient.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidatePatientSearchAsync(tenantId);
 
             var dto = _mapper.Map<PatientDto>(patient);
             return Result<PatientDto>.Success(dto);

@@ -11,6 +11,7 @@ using MediQueue.Domain.Interfaces;
 using MediQueue.Domain.ValueObjects;
 
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
 
 namespace MediQueue.Application.ClinicalVisits.EventHandlers;
 
@@ -38,13 +39,19 @@ public class VisitFinalizedEventHandler : INotificationHandler<DomainEventNotifi
 {
     private readonly IEmailService _emailService;
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
     public VisitFinalizedEventHandler(
         IEmailService emailService,
-        IUnitOfWork unitOfWork)
+        IUnitOfWork unitOfWork,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _emailService = emailService;
         _unitOfWork = unitOfWork;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task Handle(DomainEventNotification<VisitFinalizedEvent> notification, CancellationToken cancellationToken)
@@ -59,6 +66,9 @@ public class VisitFinalizedEventHandler : INotificationHandler<DomainEventNotifi
         {
             appointment.Complete();
             await _unitOfWork.Appointments.UpdateAsync(appointment);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateTodaysAppointmentsAsync(tenantId);
         }
 
         // 2. Auto-create invoice

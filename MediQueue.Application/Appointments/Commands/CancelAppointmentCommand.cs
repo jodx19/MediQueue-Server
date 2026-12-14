@@ -5,6 +5,8 @@ using System.Threading.Tasks;
 using FluentValidation;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
+using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Exceptions;
 using MediQueue.Domain.Interfaces;
 
@@ -28,10 +30,17 @@ public class CancelAppointmentCommandValidator : AbstractValidator<CancelAppoint
 public class CancelAppointmentCommandHandler : IRequestHandler<CancelAppointmentCommand, Result>
 {
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public CancelAppointmentCommandHandler(IUnitOfWork unitOfWork)
+    public CancelAppointmentCommandHandler(
+        IUnitOfWork unitOfWork,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result> Handle(CancelAppointmentCommand request, CancellationToken cancellationToken)
@@ -48,6 +57,9 @@ public class CancelAppointmentCommandHandler : IRequestHandler<CancelAppointment
 
             await _unitOfWork.Appointments.UpdateAsync(appointment);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateAppointmentCachesAsync(tenantId, appointment.DoctorId, appointment.ScheduledAt);
 
             return Result.Success();
         }

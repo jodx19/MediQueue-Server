@@ -5,6 +5,8 @@ using System.Threading.Tasks;
 using FluentValidation;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
+using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Exceptions;
 using MediQueue.Domain.Interfaces;
 
@@ -28,10 +30,17 @@ public class SetDoctorUnavailableCommandValidator : AbstractValidator<SetDoctorU
 public class SetDoctorUnavailableCommandHandler : IRequestHandler<SetDoctorUnavailableCommand, Result>
 {
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public SetDoctorUnavailableCommandHandler(IUnitOfWork unitOfWork)
+    public SetDoctorUnavailableCommandHandler(
+        IUnitOfWork unitOfWork,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result> Handle(SetDoctorUnavailableCommand request, CancellationToken cancellationToken)
@@ -48,6 +57,10 @@ public class SetDoctorUnavailableCommandHandler : IRequestHandler<SetDoctorUnava
 
             await _unitOfWork.Doctors.UpdateAsync(doctor);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(doctor.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateDoctorsBySpecialtyAsync(tenantId);
+            await _cacheService.InvalidateDoctorAvailabilityForDoctorAsync(tenantId, doctor.Id);
 
             return Result.Success();
         }

@@ -5,6 +5,8 @@ using System.Threading.Tasks;
 using FluentValidation;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
+using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Exceptions;
 using MediQueue.Domain.Interfaces;
 
@@ -24,10 +26,17 @@ public class DeactivatePatientCommandValidator : AbstractValidator<DeactivatePat
 public class DeactivatePatientCommandHandler : IRequestHandler<DeactivatePatientCommand, Result>
 {
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public DeactivatePatientCommandHandler(IUnitOfWork unitOfWork)
+    public DeactivatePatientCommandHandler(
+        IUnitOfWork unitOfWork,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result> Handle(DeactivatePatientCommand request, CancellationToken cancellationToken)
@@ -45,6 +54,9 @@ public class DeactivatePatientCommandHandler : IRequestHandler<DeactivatePatient
             await _unitOfWork.Patients.UpdateAsync(patient);
             await _unitOfWork.Patients.SoftDeleteAsync(patient.Id);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(patient.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidatePatientSearchAsync(tenantId);
 
             return Result.Success();
         }

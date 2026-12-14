@@ -7,6 +7,8 @@ using FluentValidation;
 using MediatR;
 using MediQueue.Application.Appointments.DTOs;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
+using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Exceptions;
 using MediQueue.Domain.Interfaces;
 
@@ -26,11 +28,19 @@ public class ConfirmAppointmentCommandHandler : IRequestHandler<ConfirmAppointme
 {
     private readonly IUnitOfWork _unitOfWork;
     private readonly IMapper _mapper;
+    private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public ConfirmAppointmentCommandHandler(IUnitOfWork unitOfWork, IMapper mapper)
+    public ConfirmAppointmentCommandHandler(
+        IUnitOfWork unitOfWork,
+        IMapper mapper,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
         _mapper = mapper;
+        _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result<AppointmentDto>> Handle(ConfirmAppointmentCommand request, CancellationToken cancellationToken)
@@ -47,6 +57,9 @@ public class ConfirmAppointmentCommandHandler : IRequestHandler<ConfirmAppointme
 
             await _unitOfWork.Appointments.UpdateAsync(appointment);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            var tenantId = TenantScopedCacheKeys.ResolveTenantId(appointment.TenantId, _currentUser.TenantId);
+            await _cacheService.InvalidateAppointmentCachesAsync(tenantId, appointment.DoctorId, appointment.ScheduledAt);
 
             return Result<AppointmentDto>.Success(_mapper.Map<AppointmentDto>(appointment));
         }

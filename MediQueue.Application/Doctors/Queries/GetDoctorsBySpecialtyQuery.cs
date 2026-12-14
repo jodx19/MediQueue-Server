@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using AutoMapper;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Common.Caching;
 using MediQueue.Application.Interfaces;
 using MediQueue.Application.Doctors.DTOs;
 using MediQueue.Domain.Enums;
@@ -21,37 +22,67 @@ public class GetDoctorsBySpecialtyQueryHandler : IRequestHandler<GetDoctorsBySpe
     private readonly IUnitOfWork _unitOfWork;
     private readonly IMapper _mapper;
     private readonly ICacheService _cacheService;
+    private readonly ICurrentUserService _currentUser;
 
-    public GetDoctorsBySpecialtyQueryHandler(IUnitOfWork unitOfWork, IMapper mapper, ICacheService cacheService)
+    public GetDoctorsBySpecialtyQueryHandler(
+        IUnitOfWork unitOfWork,
+        IMapper mapper,
+        ICacheService cacheService,
+        ICurrentUserService currentUser)
     {
         _unitOfWork = unitOfWork;
         _mapper = mapper;
         _cacheService = cacheService;
+        _currentUser = currentUser;
     }
 
     public async Task<Result<PagedResult<DoctorSummaryDto>>> Handle(GetDoctorsBySpecialtyQuery request, CancellationToken cancellationToken)
     {
-        var cacheKey = $"doctors:specialty:{request.Specialty}";
-        
-        var cachedResult = await _cacheService.GetAsync<List<DoctorSummaryDto>>(cacheKey);
-        
-        List<DoctorSummaryDto> allSpecialtyDoctors;
+        var hasGenerationKey = TenantScopedCacheKeys.TryDoctorsBySpecialtyGenerationKey(
+            _currentUser.TenantId,
+            out var generationKey);
 
-        if (cachedResult != null)
+        var generation = hasGenerationKey
+            ? await _cacheService.TryGetActiveGenerationAsync(generationKey)
+            : null;
+
+        var cacheKey = string.Empty;
+        var hasCacheKey = generation != null && TenantScopedCacheKeys.TryDoctorsBySpecialty(
+            _currentUser.TenantId,
+            request.Specialty,
+            request.PageNumber,
+            request.PageSize,
+            generation,
+            out cacheKey);
+
+        if (hasCacheKey)
         {
-            allSpecialtyDoctors = cachedResult;
-        }
-        else
-        {
-            var doctors = await _unitOfWork.Doctors.GetBySpecialtyAsync(request.Specialty);
-            allSpecialtyDoctors = doctors.Select(d => _mapper.Map<DoctorSummaryDto>(d)).ToList();
-            await _cacheService.SetAsync(cacheKey, allSpecialtyDoctors, TimeSpan.FromMinutes(10));
+            var cachedResult = await _cacheService.GetAsync<PagedResult<DoctorSummaryDto>>(cacheKey);
+            if (cachedResult != null)
+            {
+                return Result<PagedResult<DoctorSummaryDto>>.Success(cachedResult);
+            }
         }
 
-        // Apply pagination
+        var doctors = await _unitOfWork.Doctors.GetBySpecialtyAsync(request.Specialty);
+        var allSpecialtyDoctors = doctors.Select(d => _mapper.Map<DoctorSummaryDto>(d)).ToList();
+
         var count = allSpecialtyDoctors.Count;
-        var items = allSpecialtyDoctors.Skip((request.PageNumber - 1) * request.PageSize).Take(request.PageSize).ToList();
+        var items = allSpecialtyDoctors
+            .Skip((request.PageNumber - 1) * request.PageSize)
+            .Take(request.PageSize)
+            .ToList();
         var result = PagedResult<DoctorSummaryDto>.Create(items, count, request.PageNumber, request.PageSize);
+
+        if (hasCacheKey)
+        {
+            await _cacheService.SetIfGenerationMatchesAsync(
+                generationKey,
+                generation!,
+                cacheKey,
+                result,
+                TimeSpan.FromMinutes(10));
+        }
 
         return Result<PagedResult<DoctorSummaryDto>>.Success(result);
     }
