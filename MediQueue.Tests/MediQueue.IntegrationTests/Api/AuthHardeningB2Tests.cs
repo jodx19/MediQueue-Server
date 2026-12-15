@@ -584,6 +584,8 @@ public class AuthHardeningB2Tests
             builder.UseSetting("AzureStorage:ConnectionString", "");
             builder.UseSetting("SeedingSettings:EnableSeeding", "false");
             builder.UseSetting("RateLimiting:ForgotPasswordPolicy:PermitLimit", "100");
+            builder.UseSetting("Hangfire:DashboardUsername", "b2-test-hf-user");
+            builder.UseSetting("Hangfire:DashboardPassword", "b2-test-hf-pass-!99");
 
             builder.ConfigureAppConfiguration((_, config) =>
             {
@@ -597,7 +599,9 @@ public class AuthHardeningB2Tests
                     ["ConnectionStrings:Redis"] = "",
                     ["AzureStorage:ConnectionString"] = "",
                     ["SeedingSettings:EnableSeeding"] = "false",
-                    ["RateLimiting:ForgotPasswordPolicy:PermitLimit"] = "100"
+                    ["RateLimiting:ForgotPasswordPolicy:PermitLimit"] = "100",
+                    ["Hangfire:DashboardUsername"] = "b2-test-hf-user",
+                    ["Hangfire:DashboardPassword"] = "b2-test-hf-pass-!99"
                 });
             });
 

@@ -1133,6 +1133,8 @@ public class TenantMiddlewareSecurityTests
             builder.UseSetting("ConnectionStrings:Redis", "");
             builder.UseSetting("AzureStorage:ConnectionString", "");
             builder.UseSetting("SeedingSettings:EnableSeeding", "false");
+            builder.UseSetting("Hangfire:DashboardUsername", "sec-test-hf-user");
+            builder.UseSetting("Hangfire:DashboardPassword", "sec-test-hf-pass-!99");
 
             builder.ConfigureAppConfiguration((_, config) =>
             {
@@ -1145,7 +1147,9 @@ public class TenantMiddlewareSecurityTests
                     ["ConnectionStrings:DefaultConnection"] = "Server=(localdb)\\mssqllocaldb;Database=MediQueueSecTest;Trusted_Connection=true;",
                     ["ConnectionStrings:Redis"] = "",
                     ["AzureStorage:ConnectionString"] = "",
-                    ["SeedingSettings:EnableSeeding"] = "false"
+                    ["SeedingSettings:EnableSeeding"] = "false",
+                    ["Hangfire:DashboardUsername"] = "sec-test-hf-user",
+                    ["Hangfire:DashboardPassword"] = "sec-test-hf-pass-!99"
                 });
             });
 
