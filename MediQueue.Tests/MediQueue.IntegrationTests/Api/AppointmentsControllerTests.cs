@@ -84,8 +84,7 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
         var client = _factory.CreateAuthenticatedClient("Receptionist");
         var payload = new { AppointmentId = Guid.NewGuid(), Reason = "Patient cancelled the appointment" };
 
-        var response = await client.PostAsJsonAsync(
-            $"/api/appointments/{Guid.NewGuid()}/cancel", payload);
+        var response = await client.PostAsJsonAsync($"/api/appointments/{Guid.NewGuid()}/cancel", payload);
 
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         (await response.Content.ReadAsStringAsync()).Should().Contain("ID mismatch");
@@ -125,5 +124,14 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
             $"/api/appointments/{Guid.NewGuid()}/confirm", null);
 
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Fact]
+    public async Task Receptionist_RemainsForbidden_OnUnrelatedAdminOnlyEndpoint()
+    {
+        var client = _factory.CreateAuthenticatedClient("Receptionist");
+        var response = await client.GetAsync("/api/audit-logs");
+
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
     }
 }

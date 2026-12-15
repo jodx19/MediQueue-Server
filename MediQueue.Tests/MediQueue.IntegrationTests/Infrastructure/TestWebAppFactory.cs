@@ -13,6 +13,38 @@ namespace MediQueue.IntegrationTests.Infrastructure;
 
 public class TestWebAppFactory : WebApplicationFactory<Program>
 {
+    [ThreadStatic]
+    private static bool _loggingFirstChance;
+
+    // Preserved for CI startup diagnostics (.github/workflows/ci.yml reads /tmp/fce.txt on failure).
+    static TestWebAppFactory()
+    {
+        AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
+        {
+            if (_loggingFirstChance)
+                return;
+
+            try
+            {
+                _loggingFirstChance = true;
+                var dir = System.IO.Path.GetDirectoryName("/tmp/fce.txt");
+                if (!string.IsNullOrEmpty(dir) && System.IO.Directory.Exists(dir))
+                {
+                    System.IO.File.AppendAllText(
+                        "/tmp/fce.txt",
+                        e.Exception.GetType().FullName + ": " + e.Exception.Message + "\n");
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _loggingFirstChance = false;
+            }
+        };
+    }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
