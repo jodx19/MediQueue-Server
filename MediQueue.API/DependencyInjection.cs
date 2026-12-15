@@ -129,8 +129,10 @@ public static class DependencyInjection
         // 6. Register presentation-layer service implementations
         //    These implement Application interfaces but live in the API project
         //    because they depend on ASP.NET Core HTTP / SignalR infrastructure.
+        services.AddScoped<Services.TenantContext>();
+        services.AddScoped<ITenantContext>(sp => sp.GetRequiredService<Services.TenantContext>());
+        services.AddScoped<ITenantContextSetter>(sp => sp.GetRequiredService<Services.TenantContext>());
         services.AddScoped<ICurrentUserService, Services.CurrentUserService>();
-        services.AddScoped<ITenantContext,      Services.TenantContext>();
         services.AddScoped<IRealtimeService,    Services.SignalRRealtimeService>();
 
         return services;

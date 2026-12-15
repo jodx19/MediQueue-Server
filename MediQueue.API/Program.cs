@@ -357,6 +357,7 @@ try
     app.UseMiddleware<TenantResolutionMiddleware>();
     app.UseRateLimiter();
     app.UseAuthentication();
+    app.UseMiddleware<TenantAccessMiddleware>();
     app.UseAuthorization();
 
     // ── Hangfire Dashboard & Recurring Jobs ──────────────────────────────────

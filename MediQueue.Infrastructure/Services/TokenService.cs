@@ -8,6 +8,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.IdentityModel.Tokens;
 using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Entities;
+using MediQueue.Domain.Enums;
 
 namespace MediQueue.Infrastructure.Services;
 
@@ -36,15 +37,25 @@ public class TokenService : ITokenService
             new Claim(ClaimTypes.Role, user.Role.ToString()),
             new Claim(ClaimTypes.GivenName, user.FirstName),
             new Claim(ClaimTypes.Surname, user.LastName),
-            new Claim("Email", user.Email),
-            // User's PERMANENT tenant membership — NOT the host-resolved
-            // tenant. A user's TenantId never changes based on which
-            // subdomain/host they connect from.
-            new Claim("TenantId", user.TenantId.ToString()),
-            // Informational only — which subdomain the user logged in from.
-            // NOT used for tenant data isolation (see TenantId claim above).
-            new Claim("Subdomain", _tenantContext.Subdomain)
+            new Claim("Email", user.Email)
         };
+
+        // SuperAdmin is a platform-level identity: never stamp an arbitrary clinic
+        // TenantId or misleading "dev" Subdomain claim onto SuperAdmin tokens.
+        if (user.Role != UserRole.SuperAdmin)
+        {
+            // User's PERMANENT tenant membership — NOT the host-resolved tenant.
+            // A user's TenantId never changes based on which subdomain/host they connect from.
+            claims.Add(new Claim("TenantId", user.TenantId.ToString()));
+
+            // Only emit informational Subdomain when the active tenant context matches
+            // the user's authoritative tenant (never emit "dev" or a mismatched host).
+            if (_tenantContext.TenantId == user.TenantId &&
+                !string.IsNullOrWhiteSpace(_tenantContext.Subdomain))
+            {
+                claims.Add(new Claim("Subdomain", _tenantContext.Subdomain));
+            }
+        }
 
         if (user.DoctorId.HasValue)
         {

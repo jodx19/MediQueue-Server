@@ -18,5 +18,7 @@ public interface ITenantRepository
 
     Task UpdateAsync(Tenant tenant, CancellationToken ct = default);
 
+    Task<bool> SetActiveStatusAsync(Guid id, bool isActive, DateTime utcNow, CancellationToken ct = default);
+
     Task<IReadOnlyList<Tenant>> GetAllAsync(CancellationToken ct = default);
 }
