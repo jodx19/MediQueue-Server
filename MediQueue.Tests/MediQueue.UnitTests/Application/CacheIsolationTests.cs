@@ -412,7 +412,22 @@ public class CacheIsolationTests
         tokenService.Setup(t => t.GenerateJwtToken(userB)).Returns("jwt-b");
         tokenService.Setup(t => t.GenerateRefreshToken()).Returns("refresh-b");
 
-        var handler = new PatientLoginCommandHandler(uow.Object, tokenService.Object, cache, currentUser);
+        var activeTenantA = Tenant.Create("Clinic A", "clinic-a", "a@test.local", TenantPlan.Pro, 30);
+        typeof(Tenant).BaseType!.GetProperty("Id")!.SetValue(activeTenantA, TenantA);
+        var activeTenantB = Tenant.Create("Clinic B", "clinic-b", "b@test.local", TenantPlan.Pro, 30);
+        typeof(Tenant).BaseType!.GetProperty("Id")!.SetValue(activeTenantB, TenantB);
+
+        var tenantRepo = new Mock<ITenantRepository>();
+        tenantRepo.Setup(r => r.GetByIdAsync(TenantA, It.IsAny<CancellationToken>())).ReturnsAsync(activeTenantA);
+        tenantRepo.Setup(r => r.GetByIdAsync(TenantB, It.IsAny<CancellationToken>())).ReturnsAsync(activeTenantB);
+
+        var handler = new PatientLoginCommandHandler(
+            uow.Object,
+            tokenService.Object,
+            cache,
+            currentUser,
+            tenantRepo.Object,
+            TimeProvider.System);
 
         // 5 failed attempts in Tenant A trigger lockout for Tenant A
         for (int i = 0; i < 5; i++)
@@ -1049,9 +1064,16 @@ public class CacheIsolationTests
         var cacheMock = new Mock<ICacheService>(MockBehavior.Strict);
         var uowMock = new Mock<IUnitOfWork>(MockBehavior.Strict);
         var tokenMock = new Mock<ITokenService>(MockBehavior.Strict);
+        var tenantRepoMock = new Mock<ITenantRepository>(MockBehavior.Strict);
         var currentUser = new MutableCurrentUserService(Guid.Empty);
 
-        var handler = new PatientLoginCommandHandler(uowMock.Object, tokenMock.Object, cacheMock.Object, currentUser);
+        var handler = new PatientLoginCommandHandler(
+            uowMock.Object,
+            tokenMock.Object,
+            cacheMock.Object,
+            currentUser,
+            tenantRepoMock.Object,
+            TimeProvider.System);
         var result = await handler.Handle(
             new PatientLoginCommand { MRN = "MRN-001", DateOfBirth = new DateOnly(1990, 1, 1) },
             CancellationToken.None);
@@ -1270,21 +1292,6 @@ public class CacheIsolationTests
         // 5. int (PatientLoginCommand attempt counter)
         await redisCache.SetAsync("k:attempts", 4, TimeSpan.FromMinutes(15));
         (await redisCache.GetAsync<int>("k:attempts")).Should().Be(4);
-
-        // 6. TenantCacheEntry (TenantResolutionMiddleware snapshot)
-        var tenantEntry = new TenantCacheEntry
-        {
-            TenantId = TenantA,
-            TenantSlug = "clinic-alpha",
-            IsActive = true,
-            TrialEndsAt = DateTime.UtcNow.AddDays(10),
-            SubscriptionEndsAt = null
-        };
-        await redisCache.SetAsync("k:tenant", tenantEntry, TimeSpan.FromMinutes(5));
-        var rtTenant = await redisCache.GetAsync<TenantCacheEntry>("k:tenant");
-        rtTenant.Should().NotBeNull();
-        rtTenant.Should().BeEquivalentTo(tenantEntry);
-        rtTenant!.CanAccess().Should().BeTrue();
     }
 
     [Fact]
@@ -2830,19 +2837,7 @@ public class CacheIsolationTests
         }, CancellationToken.None);
         bookRes.IsSuccess.Should().BeTrue();
 
-        // ── 3. TenantCacheKeys.InvalidateAsync attempts BOTH snapshot and access keys on failure ──
-        var removedTenantKeys = new List<string>();
-        var failingRemoveCache = new Mock<ICacheService>();
-        failingRemoveCache.Setup(c => c.RemoveAsync(It.IsAny<string>()))
-            .Callback<string>(k => removedTenantKeys.Add(k))
-            .ThrowsAsync(new TimeoutException("Redis remove failed"));
-
-        var tenantLogger = new RecordingLogger();
-        await failingRemoveCache.Object.InvalidateAsync(TenantA, "clinic-alpha", tenantLogger);
-        removedTenantKeys.Should().Equal([TenantCacheKeys.Snapshot("clinic-alpha"), TenantCacheKeys.Access(TenantA)]);
-        tenantLogger.Warnings.Should().HaveCount(2);
-
-        // ── 4. SetIfGenerationMatchesAsync absorbs transient SetAsync failure after DB read ──
+        // ── 3. SetIfGenerationMatchesAsync absorbs transient SetAsync failure after DB read ──
         var setFailCache = new Mock<ICacheService>();
         setFailCache.Setup(c => c.GetGenerationAsync(It.IsAny<string>())).ReturnsAsync("gen-1");
         setFailCache.Setup(c => c.SetAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>()))
@@ -2852,7 +2847,7 @@ public class CacheIsolationTests
         await setFailCache.Object.SetIfGenerationMatchesAsync("mq:gen:k", "gen-1", "mq:data:k", "payload", TimeSpan.FromMinutes(1), setLogger);
         setLogger.Warnings.Should().ContainSingle();
 
-        // ── 5. OperationCanceledException is NEVER swallowed ──
+        // ── 4. OperationCanceledException is NEVER swallowed ──
         var cancelledCache = new Mock<ICacheService>();
         cancelledCache.Setup(c => c.AdvanceGenerationAsync(It.IsAny<string>()))
             .ThrowsAsync(new OperationCanceledException());

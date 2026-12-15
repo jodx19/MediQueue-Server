@@ -1,8 +1,10 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using MediQueue.Application.Interfaces;
+using MediQueue.Domain.Entities;
 using MediQueue.Domain.Interfaces;
 
 namespace MediQueue.API.Middleware;
@@ -13,12 +15,12 @@ namespace MediQueue.API.Middleware;
 ///
 /// Responsibilities:
 /// 1. Validates JWT <c>TenantId</c> claim syntax and rejects malformed or unknown tenants with 403.
-/// 2. Rejects explicit host-vs-JWT tenant mismatches with 403 before synchronizing context.
+/// 2. Rejects explicit host-vs-JWT tenant mismatches with <c>Clear()</c> + 403 before synchronizing context.
 /// 3. Enforces consistent 402 responses for suspended, inactive, and expired-past-grace tenants
-///    using generation-validated cache snapshots with live database fallback.
-/// 4. Applies an explicit, narrow SuperAdmin policy: validated <c>SuperAdmin</c> principals
-///    bypass tenant lifecycle checks ONLY on platform-management endpoints and logout
-///    (with <see cref="ITenantContext"/> cleared), and receive NO implicit access to clinic data.
+///    using request-scoped verified tenants or authoritative database reads.
+/// 4. Rejects ALL <c>SuperAdmin</c> tokens (including legacy tokens carrying <c>TenantId</c>) on all
+///    clinic routes with 403, while allowing platform-management routes and logout with
+///    <see cref="ITenantContext"/> cleared.
 /// 5. Synchronizes <see cref="ITenantContext"/> to the authoritative tenant ONLY after
 ///    validation succeeds.
 /// </summary>
@@ -40,8 +42,7 @@ public class TenantAccessMiddleware
         ITenantContext tenantContext,
         ITenantContextSetter tenantContextSetter,
         ITenantRepository tenantRepository,
-        ICacheService cacheService,
-        ITenantCacheInvalidationBarrier? invalidationBarrier = null)
+        TimeProvider timeProvider)
     {
         if (TenantRoutePolicy.IsSystemExcluded(context.Request.Path)
             || TenantRoutePolicy.IsPublicTenantOnboarding(context.Request)
@@ -51,6 +52,43 @@ public class TenantAccessMiddleware
             return;
         }
 
+        bool shouldContinue;
+        try
+        {
+            shouldContinue = await ValidateTenantAccessAsync(
+                context,
+                tenantContext,
+                tenantContextSetter,
+                tenantRepository,
+                timeProvider);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Tenant access validation failed unexpectedly.");
+            tenantContextSetter.Clear();
+            await TenantErrorResponses.WriteResolutionErrorAsync(context);
+            return;
+        }
+
+        // Execute downstream pipeline strictly OUTSIDE the tenant-access try/catch
+        // so downstream exceptions unwind to GlobalExceptionMiddleware.
+        if (shouldContinue)
+        {
+            await _next(context);
+        }
+    }
+
+    private static async Task<bool> ValidateTenantAccessAsync(
+        HttpContext context,
+        ITenantContext tenantContext,
+        ITenantContextSetter tenantContextSetter,
+        ITenantRepository tenantRepository,
+        TimeProvider timeProvider)
+    {
         var isAuthenticated = context.User?.Identity?.IsAuthenticated == true;
         if (!isAuthenticated)
         {
@@ -59,24 +97,22 @@ public class TenantAccessMiddleware
             if (tenantContextSetter.Source == TenantResolutionSource.ImplicitDevDefault
                 && tenantContext.TenantId != Guid.Empty)
             {
-                var devSnap = await TenantSnapshotCache.GetByIdAsync(
+                var devTenant = await ResolveTenantByIdAsync(
                     tenantContext.TenantId,
+                    tenantContextSetter,
                     tenantRepository,
-                    cacheService,
-                    invalidationBarrier,
-                    _logger,
                     context.RequestAborted);
 
-                if (devSnap is null || !devSnap.CanAccess())
+                var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+                if (devTenant is null || devTenant.IsDeleted || !devTenant.CanAccess(utcNow))
                 {
                     tenantContextSetter.Clear();
                     await TenantErrorResponses.WriteTenantAccessRestrictedAsync(context);
-                    return;
+                    return false;
                 }
             }
 
-            await _next(context);
-            return;
+            return true;
         }
 
         // SuperAdmin identity MUST come exclusively from the validated authentication principal.
@@ -91,7 +127,7 @@ public class TenantAccessMiddleware
         {
             tenantContextSetter.Clear();
             await TenantErrorResponses.WriteTenantForbiddenAsync(context);
-            return;
+            return false;
         }
 
         // 1. Explicit SuperAdmin platform-management routes:
@@ -99,13 +135,12 @@ public class TenantAccessMiddleware
         if (TenantRoutePolicy.IsSuperAdminPlatformEndpoint(context.Request))
         {
             tenantContextSetter.Clear();
-            await _next(context);
-            return;
+            return true;
         }
 
         // 2. Session logout (POST /api/auth/logout):
         //    Reachable for suspended/expired tenants on their own host or shared hosting,
-        //    while still rejecting cross-subdomain mismatches and unknown tenants with 403.
+        //    while still rejecting cross-subdomain mismatches and unknown/deleted tenants with 403.
         if (TenantRoutePolicy.IsLogoutEndpoint(context.Request))
         {
             if (isSuperAdmin)
@@ -114,12 +149,11 @@ public class TenantAccessMiddleware
                 {
                     tenantContextSetter.Clear();
                     await TenantErrorResponses.WriteTenantForbiddenAsync(context);
-                    return;
+                    return false;
                 }
 
                 tenantContextSetter.Clear();
-                await _next(context);
-                return;
+                return true;
             }
 
             if (tenantContextSetter.Source == TenantResolutionSource.ExplicitHost
@@ -128,53 +162,51 @@ public class TenantAccessMiddleware
             {
                 tenantContextSetter.Clear();
                 await TenantErrorResponses.WriteTenantForbiddenAsync(context);
-                return;
+                return false;
             }
 
             if (hasJwtTenantClaim)
             {
-                var logoutSnapshot = await TenantSnapshotCache.GetByIdAsync(
+                var logoutTenant = await ResolveTenantByIdAsync(
                     jwtTenantId,
+                    tenantContextSetter,
                     tenantRepository,
-                    cacheService,
-                    invalidationBarrier,
-                    _logger,
                     context.RequestAborted);
 
-                if (logoutSnapshot is null)
+                if (logoutTenant is null || logoutTenant.IsDeleted)
                 {
                     tenantContextSetter.Clear();
                     await TenantErrorResponses.WriteTenantForbiddenAsync(context);
-                    return;
+                    return false;
                 }
 
                 tenantContextSetter.SetTenant(
-                    logoutSnapshot.TenantId,
-                    logoutSnapshot.TenantSlug,
+                    logoutTenant.Id,
+                    logoutTenant.Subdomain,
                     TenantResolutionSource.AuthenticatedJwt);
             }
 
-            await _next(context);
-            return;
+            return true;
         }
 
         // 3. All clinic-scoped endpoints (including GET /api/auth/me):
-        //    SuperAdmin has NO wildcard exemption and NO implicit access to clinic data.
-        if (isSuperAdmin && !hasJwtTenantClaim)
+        //    Reject ALL SuperAdmin tokens (including legacy tokens carrying TenantId).
+        if (isSuperAdmin)
         {
             tenantContextSetter.Clear();
             await TenantErrorResponses.WriteTenantForbiddenAsync(context);
-            return;
+            return false;
         }
 
-        // Explicit host subdomain MUST match the JWT TenantId (reject cross-tenant subdomain use).
+        // Explicit host subdomain MUST match the JWT TenantId BEFORE reusing any verified tenant.
         if (tenantContextSetter.Source == TenantResolutionSource.ExplicitHost
             && tenantContext.TenantId != Guid.Empty
             && hasJwtTenantClaim
             && tenantContext.TenantId != jwtTenantId)
         {
+            tenantContextSetter.Clear();
             await TenantErrorResponses.WriteTenantForbiddenAsync(context);
-            return;
+            return false;
         }
 
         Guid effectiveTenantId;
@@ -182,7 +214,8 @@ public class TenantAccessMiddleware
         {
             effectiveTenantId = jwtTenantId;
         }
-        else if (tenantContext.TenantId != Guid.Empty)
+        else if (tenantContextSetter.Source == TenantResolutionSource.ImplicitDevDefault
+                 && tenantContext.TenantId != Guid.Empty)
         {
             // Claimless tokens in Testing/Development loopback inherit the validated dev host context.
             effectiveTenantId = tenantContext.TenantId;
@@ -191,39 +224,53 @@ public class TenantAccessMiddleware
         {
             tenantContextSetter.Clear();
             await TenantErrorResponses.WriteTenantForbiddenAsync(context);
-            return;
+            return false;
         }
 
-        var snapshot = await TenantSnapshotCache.GetByIdAsync(
+        var tenant = await ResolveTenantByIdAsync(
             effectiveTenantId,
+            tenantContextSetter,
             tenantRepository,
-            cacheService,
-            invalidationBarrier,
-            _logger,
             context.RequestAborted);
 
-        if (snapshot is null)
+        if (tenant is null || tenant.IsDeleted)
         {
             // Unknown or deleted tenant in JWT -> fail closed with 403.
             tenantContextSetter.Clear();
             await TenantErrorResponses.WriteTenantForbiddenAsync(context);
-            return;
+            return false;
         }
 
-        if (!snapshot.CanAccess())
+        var now = timeProvider.GetUtcNow().UtcDateTime;
+        if (!tenant.CanAccess(now))
         {
             tenantContextSetter.Clear();
             await TenantErrorResponses.WriteTenantAccessRestrictedAsync(context);
-            return;
+            return false;
         }
 
         // Synchronize ITenantContext strictly AFTER validation succeeds.
         tenantContextSetter.SetTenant(
-            snapshot.TenantId,
-            snapshot.TenantSlug,
+            tenant.Id,
+            tenant.Subdomain,
             TenantResolutionSource.AuthenticatedJwt);
 
-        await _next(context);
+        return true;
+    }
+
+    private static async Task<Tenant?> ResolveTenantByIdAsync(
+        Guid tenantId,
+        ITenantContextSetter tenantContextSetter,
+        ITenantRepository tenantRepository,
+        CancellationToken ct)
+    {
+        if (tenantContextSetter.VerifiedTenant is not null
+            && tenantContextSetter.VerifiedTenant.Id == tenantId)
+        {
+            return tenantContextSetter.VerifiedTenant;
+        }
+
+        return await tenantRepository.GetByIdAsync(tenantId, ct);
     }
 }
 

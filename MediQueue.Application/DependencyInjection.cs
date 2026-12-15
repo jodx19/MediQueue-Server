@@ -40,7 +40,6 @@ public static class DependencyInjection
         // Register Memory Cache (required for ICacheService implementations that use it)
         services.AddMemoryCache();
         services.TryAddSingleton(TimeProvider.System);
-        services.AddSingleton<ITenantCacheInvalidationBarrier, TenantCacheInvalidationBarrier>();
         services.AddScoped<ITenantUsageService, TenantUsageService>();
         
         return services;

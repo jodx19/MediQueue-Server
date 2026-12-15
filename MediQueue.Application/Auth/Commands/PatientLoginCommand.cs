@@ -33,17 +33,23 @@ public class PatientLoginCommandHandler : IRequestHandler<PatientLoginCommand, R
     private readonly ITokenService _tokenService;
     private readonly ICacheService _cacheService;
     private readonly ICurrentUserService _currentUser;
+    private readonly ITenantRepository _tenantRepository;
+    private readonly TimeProvider _timeProvider;
 
     public PatientLoginCommandHandler(
         IUnitOfWork unitOfWork,
         ITokenService tokenService,
         ICacheService cacheService,
-        ICurrentUserService currentUser)
+        ICurrentUserService currentUser,
+        ITenantRepository tenantRepository,
+        TimeProvider timeProvider)
     {
-        _unitOfWork = unitOfWork;
-        _tokenService = tokenService;
-        _cacheService = cacheService;
-        _currentUser = currentUser;
+        _unitOfWork = unitOfWork ?? throw new ArgumentNullException(nameof(unitOfWork));
+        _tokenService = tokenService ?? throw new ArgumentNullException(nameof(tokenService));
+        _cacheService = cacheService ?? throw new ArgumentNullException(nameof(cacheService));
+        _currentUser = currentUser ?? throw new ArgumentNullException(nameof(currentUser));
+        _tenantRepository = tenantRepository ?? throw new ArgumentNullException(nameof(tenantRepository));
+        _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     }
 
     public async Task<Result<AuthResponseDto>> Handle(PatientLoginCommand request, CancellationToken cancellationToken)
@@ -51,6 +57,13 @@ public class PatientLoginCommandHandler : IRequestHandler<PatientLoginCommand, R
         if (_currentUser.TenantId == Guid.Empty)
         {
             return Result<AuthResponseDto>.Failure("Tenant context is required.");
+        }
+
+        var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
+        var tenant = await _tenantRepository.GetByIdAsync(_currentUser.TenantId, cancellationToken);
+        if (tenant is null || tenant.IsDeleted || !tenant.CanAccess(utcNow))
+        {
+            return Result<AuthResponseDto>.Failure("Invalid MRN or Date of Birth.");
         }
 
         if (!TenantScopedCacheKeys.TryPatientLoginAttempts(_currentUser.TenantId, request.MRN, out var cacheKey))
@@ -66,7 +79,7 @@ public class PatientLoginCommandHandler : IRequestHandler<PatientLoginCommand, R
         }
 
         var patient = await _unitOfWork.Patients.GetByMRNAsync(request.MRN.Trim());
-        if (patient == null)
+        if (patient == null || patient.TenantId != _currentUser.TenantId)
         {
             await _cacheService.SetAsync(cacheKey, attempts + 1, TimeSpan.FromMinutes(15));
             return Result<AuthResponseDto>.Failure("Invalid MRN or Date of Birth.");
@@ -111,18 +124,20 @@ public class PatientLoginCommandHandler : IRequestHandler<PatientLoginCommand, R
             await _unitOfWork.SaveChangesAsync(cancellationToken);
         }
 
-        if (!user.IsActive)
+        if (user.TenantId != _currentUser.TenantId || !user.IsActive)
         {
-            return Result<AuthResponseDto>.Failure("User account is deactivated.");
+            return Result<AuthResponseDto>.Failure(user.TenantId != _currentUser.TenantId
+                ? "Invalid MRN or Date of Birth."
+                : "User account is deactivated.");
         }
 
         var tokenString = _tokenService.GenerateJwtToken(user);
         var refreshToken = _tokenService.GenerateRefreshToken();
         
         // Expiry time (default to 60 minutes)
-        var expiryTime = DateTime.UtcNow.AddMinutes(60);
+        var expiryTime = utcNow.AddMinutes(60);
 
-        user.UpdateRefreshToken(refreshToken, DateTime.UtcNow.AddDays(7));
+        user.UpdateRefreshToken(refreshToken, utcNow.AddDays(7));
         await _unitOfWork.Users.UpdateAsync(user);
         await _unitOfWork.SaveChangesAsync(cancellationToken);
 

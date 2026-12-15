@@ -28,6 +28,7 @@ public class AuthService : IAuthService
     private readonly ITenantRepository _tenantRepository;
     private readonly ITenantContext _tenantContext;
     private readonly ITenantContextSetter _tenantContextSetter;
+    private readonly TimeProvider _timeProvider;
 
     public AuthService(
         IUnitOfWork unitOfWork,
@@ -36,15 +37,17 @@ public class AuthService : IAuthService
         ITokenService tokenService,
         ITenantRepository tenantRepository,
         ITenantContext tenantContext,
-        ITenantContextSetter tenantContextSetter)
+        ITenantContextSetter tenantContextSetter,
+        TimeProvider timeProvider)
     {
-        _unitOfWork = unitOfWork;
-        _configuration = configuration;
-        _passwordHasher = passwordHasher;
-        _tokenService = tokenService;
-        _tenantRepository = tenantRepository;
-        _tenantContext = tenantContext;
-        _tenantContextSetter = tenantContextSetter;
+        _unitOfWork = unitOfWork ?? throw new ArgumentNullException(nameof(unitOfWork));
+        _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
+        _passwordHasher = passwordHasher ?? throw new ArgumentNullException(nameof(passwordHasher));
+        _tokenService = tokenService ?? throw new ArgumentNullException(nameof(tokenService));
+        _tenantRepository = tenantRepository ?? throw new ArgumentNullException(nameof(tenantRepository));
+        _tenantContext = tenantContext ?? throw new ArgumentNullException(nameof(tenantContext));
+        _tenantContextSetter = tenantContextSetter ?? throw new ArgumentNullException(nameof(tenantContextSetter));
+        _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     }
 
     /// <summary>Reads RefreshTokenExpiryDays from config (default 7 if missing).</summary>
@@ -75,13 +78,14 @@ public class AuthService : IAuthService
         var tokenString = _tokenService.GenerateJwtToken(user);
         var refreshToken = _tokenService.GenerateRefreshToken();
 
+        var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
         var jwtSettings = _configuration.GetSection("JwtSettings");
         var expiryMinutes = int.Parse(jwtSettings["ExpiryMinutes"] ?? "60");
-        var expiryTime = DateTime.UtcNow.AddMinutes(expiryMinutes);
+        var expiryTime = utcNow.AddMinutes(expiryMinutes);
 
         var tokenResponse = new AuthResponseDto(tokenString, refreshToken, expiryTime, user.Username, user.Role.ToString());
 
-        user.UpdateRefreshToken(tokenResponse.RefreshToken, DateTime.UtcNow.AddDays(RefreshTokenExpiryDays));
+        user.UpdateRefreshToken(tokenResponse.RefreshToken, utcNow.AddDays(RefreshTokenExpiryDays));
         await _unitOfWork.Users.UpdateAsync(user);
         await _unitOfWork.SaveChangesAsync();
 
@@ -102,7 +106,8 @@ public class AuthService : IAuthService
             return Result<AuthResponseDto>.Failure("Invalid refresh token.");
         }
 
-        if (!user.RefreshTokenExpiryTime.HasValue || user.RefreshTokenExpiryTime.Value <= DateTime.UtcNow)
+        var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
+        if (!user.RefreshTokenExpiryTime.HasValue || user.RefreshTokenExpiryTime.Value <= utcNow)
         {
             return Result<AuthResponseDto>.Failure("Refresh token has expired.");
         }
@@ -114,10 +119,10 @@ public class AuthService : IAuthService
 
         var accessToken = _tokenService.GenerateJwtToken(user);
         var newRefreshToken = _tokenService.GenerateRefreshToken();
-        var expiresAt = DateTime.UtcNow.AddMinutes(
+        var expiresAt = utcNow.AddMinutes(
             int.Parse(_configuration.GetSection("JwtSettings")["ExpiryMinutes"] ?? "60"));
 
-        user.UpdateRefreshToken(newRefreshToken, DateTime.UtcNow.AddDays(RefreshTokenExpiryDays));
+        user.UpdateRefreshToken(newRefreshToken, utcNow.AddDays(RefreshTokenExpiryDays));
         await _unitOfWork.Users.UpdateAsync(user);
         await _unitOfWork.SaveChangesAsync();
 
@@ -164,7 +169,8 @@ public class AuthService : IAuthService
         // Always validate lifecycle state directly against the authoritative repository
         // before minting fresh Access/Refresh tokens (supports shared hosting where host is Unresolved).
         var tenant = await _tenantRepository.GetByIdAsync(user.TenantId);
-        if (tenant is null || !tenant.CanAccess())
+        var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
+        if (tenant is null || tenant.IsDeleted || !tenant.CanAccess(utcNow))
             return false;
 
         // Bind authoritative DB tenant and slug so TokenService emits accurate Subdomain
@@ -197,13 +203,14 @@ public class AuthService : IAuthService
         var tokenString = _tokenService.GenerateJwtToken(user);
         var refreshToken = _tokenService.GenerateRefreshToken();
 
+        var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
         var jwtSettings = _configuration.GetSection("JwtSettings");
         var expiryMinutes = int.Parse(jwtSettings["ExpiryMinutes"] ?? "60");
-        var expiryTime = DateTime.UtcNow.AddMinutes(expiryMinutes);
+        var expiryTime = utcNow.AddMinutes(expiryMinutes);
 
         var tokenResponse = new AuthResponseDto(tokenString, refreshToken, expiryTime, user.Username, user.Role.ToString());
 
-        user.UpdateRefreshToken(tokenResponse.RefreshToken, DateTime.UtcNow.AddDays(RefreshTokenExpiryDays));
+        user.UpdateRefreshToken(tokenResponse.RefreshToken, utcNow.AddDays(RefreshTokenExpiryDays));
         await _unitOfWork.Users.UpdateAsync(user);
         await _unitOfWork.SaveChangesAsync();
 
@@ -216,16 +223,28 @@ public class AuthService : IAuthService
         // Silent: do NOT reveal whether the user exists. The /logout endpoint
         // returns 204 unconditionally — probing a userId by calling logout
         // must not be a discovery oracle.
-        if (string.IsNullOrWhiteSpace(userId) || !Guid.TryParse(userId, out var id))
+        if (string.IsNullOrWhiteSpace(userId) || !Guid.TryParse(userId, out var id) || id == Guid.Empty)
             return;
 
-        var user = await _unitOfWork.Users.GetByIdAsync(id);
+        var user = await _unitOfWork.Users.GetByIdForLogoutAsync(id, ct);
         if (user is null)
+            return;
+
+        // Defense in depth: when a clinic TenantContext is bound, prevent cross-tenant revocation.
+        if (user.Role != UserRole.SuperAdmin
+            && _tenantContext.TenantId != Guid.Empty
+            && user.TenantId != _tenantContext.TenantId)
+        {
+            return;
+        }
+
+        // Idempotent: repeated logout or already-revoked tokens require no write.
+        if (user.RefreshToken is null && !user.RefreshTokenExpiryTime.HasValue)
             return;
 
         user.RevokeRefreshToken();
         await _unitOfWork.Users.UpdateAsync(user);
-        await _unitOfWork.SaveChangesAsync();
+        await _unitOfWork.SaveChangesAsync(ct);
     }
 
 }

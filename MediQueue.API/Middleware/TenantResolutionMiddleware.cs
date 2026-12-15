@@ -29,8 +29,6 @@ namespace MediQueue.API.Middleware;
 /// </summary>
 public class TenantResolutionMiddleware
 {
-    public static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
-
     private static readonly Regex SubdomainSlugRegex = new(
         @"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -63,8 +61,7 @@ public class TenantResolutionMiddleware
         HttpContext context,
         ITenantContextSetter tenantContextSetter,
         ITenantRepository tenantRepository,
-        ICacheService cacheService,
-        ITenantCacheInvalidationBarrier? invalidationBarrier = null)
+        TimeProvider timeProvider)
     {
         // Always begin the request scope in a clean Unresolved state.
         tenantContextSetter.Clear();
@@ -96,8 +93,7 @@ public class TenantResolutionMiddleware
                 host,
                 tenantContextSetter,
                 tenantRepository,
-                cacheService,
-                invalidationBarrier);
+                timeProvider);
         }
         catch (OperationCanceledException)
         {
@@ -124,8 +120,7 @@ public class TenantResolutionMiddleware
         string host,
         ITenantContextSetter tenantContextSetter,
         ITenantRepository tenantRepository,
-        ICacheService cacheService,
-        ITenantCacheInvalidationBarrier? invalidationBarrier)
+        TimeProvider timeProvider)
     {
         // 1. Shared-hosting domains (.runasp.net, .databaseasp.net):
         //    Single-app hostname carries no clinic subdomain. Never trust X-Subdomain
@@ -173,8 +168,7 @@ public class TenantResolutionMiddleware
                     headerSubdomain,
                     tenantContextSetter,
                     tenantRepository,
-                    cacheService,
-                    invalidationBarrier);
+                    timeProvider);
             }
 
             // Bare loopback without X-Subdomain: allow pre-auth credential/logout routes
@@ -189,8 +183,7 @@ public class TenantResolutionMiddleware
                 context,
                 tenantContextSetter,
                 tenantRepository,
-                cacheService,
-                invalidationBarrier);
+                timeProvider);
         }
 
         // 3. Reject non-loopback raw IPv4/IPv6 literals (never split octets as subdomains).
@@ -248,8 +241,7 @@ public class TenantResolutionMiddleware
             candidate,
             tenantContextSetter,
             tenantRepository,
-            cacheService,
-            invalidationBarrier);
+            timeProvider);
     }
 
     private async Task<bool> ResolveExplicitSubdomainAsync(
@@ -257,33 +249,28 @@ public class TenantResolutionMiddleware
         string subdomain,
         ITenantContextSetter tenantContextSetter,
         ITenantRepository tenantRepository,
-        ICacheService cacheService,
-        ITenantCacheInvalidationBarrier? invalidationBarrier)
+        TimeProvider timeProvider)
     {
-        var snapshot = await TenantSnapshotCache.GetBySubdomainAsync(
+        var tenant = await tenantRepository.GetBySubdomainAsync(
             subdomain,
-            tenantRepository,
-            cacheService,
-            invalidationBarrier,
-            _logger,
             context.RequestAborted);
 
-        if (snapshot is null)
+        if (tenant is null || tenant.IsDeleted)
         {
             await TenantErrorResponses.WriteClinicNotFoundAsync(context);
             return false;
         }
 
-        if (!snapshot.CanAccess())
+        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        if (!tenant.CanAccess(utcNow))
         {
             // Allow POST /api/auth/logout to proceed to authentication + TenantAccessMiddleware
             // so a suspended clinic user on their own subdomain can still revoke their refresh token,
             // while cross-subdomain mismatches are still rejected with 403.
             if (TenantRoutePolicy.IsLogoutEndpoint(context.Request))
             {
-                tenantContextSetter.SetTenant(
-                    snapshot.TenantId,
-                    snapshot.TenantSlug,
+                tenantContextSetter.SetVerifiedTenant(
+                    tenant,
                     TenantResolutionSource.ExplicitHost);
                 return true;
             }
@@ -292,9 +279,8 @@ public class TenantResolutionMiddleware
             return false;
         }
 
-        tenantContextSetter.SetTenant(
-            snapshot.TenantId,
-            snapshot.TenantSlug,
+        tenantContextSetter.SetVerifiedTenant(
+            tenant,
             TenantResolutionSource.ExplicitHost);
         return true;
     }
@@ -303,26 +289,22 @@ public class TenantResolutionMiddleware
         HttpContext context,
         ITenantContextSetter tenantContextSetter,
         ITenantRepository tenantRepository,
-        ICacheService cacheService,
-        ITenantCacheInvalidationBarrier? invalidationBarrier)
+        TimeProvider timeProvider)
     {
         // Strictly resolve only the explicit "dev" tenant — NEVER fall back to
         // GetAllAsync().FirstOrDefault(...) or any other clinic in the database.
-        var devSnapshot = await TenantSnapshotCache.GetBySubdomainAsync(
+        var devTenant = await tenantRepository.GetBySubdomainAsync(
             "dev",
-            tenantRepository,
-            cacheService,
-            invalidationBarrier,
-            _logger,
             context.RequestAborted);
 
-        if (devSnapshot is null)
+        if (devTenant is null || devTenant.IsDeleted)
         {
             // No "dev" tenant exists: stay Unresolved (Guid.Empty), never pick another tenant.
             return true;
         }
 
-        if (!devSnapshot.CanAccess())
+        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        if (!devTenant.CanAccess(utcNow))
         {
             // Anonymous requests on bare loopback when "dev" is suspended fail closed with 402.
             if (TenantRoutePolicy.IsAnonymousClinicScopedEndpoint(context.Request)
@@ -335,16 +317,14 @@ public class TenantResolutionMiddleware
             // An Authorization header is present: record ImplicitDevDefault so claimless dev/test
             // tokens are still rejected with 402 in TenantAccessMiddleware, while valid tokens
             // carrying another active clinic's TenantId are evaluated against their own tenant.
-            tenantContextSetter.SetTenant(
-                devSnapshot.TenantId,
-                devSnapshot.TenantSlug,
+            tenantContextSetter.SetVerifiedTenant(
+                devTenant,
                 TenantResolutionSource.ImplicitDevDefault);
             return true;
         }
 
-        tenantContextSetter.SetTenant(
-            devSnapshot.TenantId,
-            devSnapshot.TenantSlug,
+        tenantContextSetter.SetVerifiedTenant(
+            devTenant,
             TenantResolutionSource.ImplicitDevDefault);
         return true;
     }

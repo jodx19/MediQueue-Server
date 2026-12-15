@@ -90,13 +90,20 @@ public class GlobalExceptionMiddleware
             _ => (
                 StatusCodes.Status500InternalServerError,
                 _env.IsDevelopment() ? exception.Message : "An unexpected error occurred",
-                new List<string> { exception.Message }
+                _env.IsDevelopment()
+                    ? new List<string> { exception.Message }
+                    : new List<string> { "An unexpected error occurred." }
             )
         };
 
         if (statusCode == StatusCodes.Status500InternalServerError)
         {
             _logger.LogError(exception, "Unhandled exception: {Message}", exception.Message);
+        }
+
+        if (context.Response.HasStarted)
+        {
+            return;
         }
 
         context.Response.StatusCode = statusCode;

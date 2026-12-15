@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using FluentValidation;
 using MediatR;
 using MediQueue.Application.Common;
+using MediQueue.Application.Interfaces;
 using MediQueue.Domain.Entities;
 using MediQueue.Domain.Interfaces;
 using Microsoft.AspNetCore.Identity;
@@ -32,21 +33,44 @@ public class ResetPasswordCommandHandler : IRequestHandler<ResetPasswordCommand,
 {
     private readonly IUnitOfWork _unitOfWork;
     private readonly IPasswordHasher<AppUser> _passwordHasher;
+    private readonly ITenantRepository _tenantRepository;
+    private readonly ITenantContext _tenantContext;
+    private readonly ITenantContextSetter _tenantContextSetter;
+    private readonly TimeProvider _timeProvider;
 
-    public ResetPasswordCommandHandler(IUnitOfWork unitOfWork, IPasswordHasher<AppUser> passwordHasher)
+    public ResetPasswordCommandHandler(
+        IUnitOfWork unitOfWork,
+        IPasswordHasher<AppUser> passwordHasher,
+        ITenantRepository tenantRepository,
+        ITenantContext tenantContext,
+        ITenantContextSetter tenantContextSetter,
+        TimeProvider timeProvider)
     {
         _unitOfWork = unitOfWork;
         _passwordHasher = passwordHasher;
+        _tenantRepository = tenantRepository;
+        _tenantContext = tenantContext;
+        _tenantContextSetter = tenantContextSetter;
+        _timeProvider = timeProvider;
     }
 
     public async Task<Result> Handle(ResetPasswordCommand request, CancellationToken cancellationToken)
     {
         var user = await _unitOfWork.Users.GetByEmailAsync(request.Email);
-        
-        if (user == null || 
-            user.PasswordResetToken != request.Token || 
-            user.PasswordResetTokenExpiresAt == null || 
-            user.PasswordResetTokenExpiresAt < DateTime.UtcNow)
+        var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
+
+        if (user == null ||
+            !user.IsActive ||
+            !await AuthTenantLifecycleValidator.IsTenantAllowedForUserAsync(
+                user,
+                _tenantRepository,
+                _tenantContext,
+                _tenantContextSetter,
+                utcNow,
+                cancellationToken) ||
+            user.PasswordResetToken != request.Token ||
+            user.PasswordResetTokenExpiresAt == null ||
+            user.PasswordResetTokenExpiresAt < utcNow)
         {
             return Result.Failure("Invalid or expired password reset token.");
         }

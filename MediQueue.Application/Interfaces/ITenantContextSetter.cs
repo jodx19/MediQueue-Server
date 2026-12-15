@@ -1,4 +1,5 @@
 using System;
+using MediQueue.Domain.Entities;
 
 namespace MediQueue.Application.Interfaces;
 
@@ -29,6 +30,18 @@ public enum TenantResolutionSource
 public interface ITenantContextSetter
 {
     TenantResolutionSource Source { get; }
+
+    /// <summary>
+    /// Request-scoped verified <see cref="Tenant"/> loaded during the current request.
+    /// Never stored in static, singleton, or cross-request state.
+    /// </summary>
+    Tenant? VerifiedTenant { get; }
+
+    /// <summary>
+    /// Records the authoritative, request-scoped <see cref="Tenant"/> resolved for the current HTTP request.
+    /// Only <c>TenantResolutionMiddleware</c> may call this method.
+    /// </summary>
+    void SetVerifiedTenant(Tenant tenant, TenantResolutionSource source);
 
     void SetTenant(Guid tenantId, string subdomain, TenantResolutionSource source);
 

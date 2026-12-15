@@ -91,10 +91,9 @@ public class TenantMiddlewareSecurityTests
         response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
         await AssertSanitizedApiFailureAsync(response, "clinic-alpha", "clinic-beta", TenantAlphaId.ToString(), TenantBetaId.ToString());
 
-        // Also prove directly at unit level that TenantContext is NOT overwritten with TenantBetaId on mismatch.
+        // Also prove directly at unit level that TenantContext is cleared and NOT overwritten with TenantBetaId on mismatch.
         using var scope = factory.Services.CreateScope();
         var repo = scope.ServiceProvider.GetRequiredService<ITenantRepository>();
-        var cache = scope.ServiceProvider.GetRequiredService<ICacheService>();
         var tenantCtx = new TenantContext();
         tenantCtx.SetTenant(TenantAlphaId, "clinic-alpha", TenantResolutionSource.ExplicitHost);
 
@@ -110,11 +109,12 @@ public class TenantMiddlewareSecurityTests
         httpContext.Request.Path = "/api/appointments";
         httpContext.User = CreatePrincipal(TenantBetaId, "Admin");
 
-        await middleware.InvokeAsync(httpContext, tenantCtx, tenantCtx, repo, cache);
+        await middleware.InvokeAsync(httpContext, tenantCtx, tenantCtx, repo, TimeProvider.System);
 
         downstreamCalled.Should().BeFalse();
         httpContext.Response.StatusCode.Should().Be(StatusCodes.Status403Forbidden);
-        tenantCtx.TenantId.Should().Be(TenantAlphaId);
+        tenantCtx.TenantId.Should().Be(Guid.Empty);
+        tenantCtx.Source.Should().Be(TenantResolutionSource.Unresolved);
     }
 
     // ── 3. Shared-hosting domains (.runasp.net / .databaseasp.net) ───────────
@@ -245,13 +245,12 @@ public class TenantMiddlewareSecurityTests
         ownLogoutRes.StatusCode.Should().Be(HttpStatusCode.NoContent);
     }
 
-    // ── 8. Suspend / Activate Cache Invalidation & Failure Modes ─────────────
+    // ── 8. Cache-Independent Lifecycle Enforcement (Design A) ────────────────
 
     [Fact]
-    public async Task SuspendAndActivate_WithSwallowedRedisDeleteFailure_StillBlocksOldJwtImmediatelyViaGenerationAdvance()
+    public async Task SuspendAndActivate_ImmediatelyEnforcesLifecycleChanges_WithoutInvokingCache()
     {
-        // Simulates RedisCacheService.RemoveAsync swallowing a transient Redis error WITHOUT throwing.
-        var recordingCache = new SwallowingDeleteMemoryCacheDecorator();
+        var recordingCache = new RecordingCacheDecorator();
         await using var factory = new SecurityWebAppFactory("Production", services =>
         {
             services.RemoveAll<ICacheService>();
@@ -263,7 +262,7 @@ public class TenantMiddlewareSecurityTests
         var alphaToken = GenerateJwt(TenantAlphaId, "Admin", "alpha-admin@clinic.test");
         var superAdminToken = GenerateSuperAdminJwt();
 
-        // Warm BOTH host-resolution cache and JWT-access cache for TenantAlpha.
+        // 1. Active clinic succeeds on host and shared-host JWT paths without touching ICacheService.
         using (var warmReq = CreateRequest(HttpMethod.Get, "https://clinic-alpha.mediqueue.com/api/auth/me", alphaToken))
         using (var warmRes = await client.SendAsync(warmReq))
         {
@@ -272,16 +271,15 @@ public class TenantMiddlewareSecurityTests
 
         recordingCache.SwallowDeletes = true;
 
-        // Suspend TenantAlpha via SuperAdmin platform endpoint while RemoveAsync silently fails (no exception).
+        // 2. Suspend TenantAlpha via SuperAdmin platform endpoint -> immediate DB-authoritative 402, zero cache calls.
         using (var suspendReq = CreateRequest(HttpMethod.Put, $"https://mediqueue-api.runasp.net/api/tenants/{TenantAlphaId}/suspend", superAdminToken))
         using (var suspendRes = await client.SendAsync(suspendReq))
         {
             suspendRes.StatusCode.Should().Be(HttpStatusCode.OK);
         }
 
-        recordingCache.SwallowedDeleteKeys.Should().NotBeEmpty("RemoveAsync was invoked and silently swallowed");
+        recordingCache.Operations.Should().BeEmpty("Design A tenant auth/lifecycle must not read, write, or invalidate ICacheService");
 
-        // Immediate next requests MUST NOT trust the undeleted prior-generation cache snapshot!
         using (var afterSuspHostReq = CreateRequest(HttpMethod.Get, "https://clinic-alpha.mediqueue.com/api/auth/me", alphaToken))
         using (var afterSuspHostRes = await client.SendAsync(afterSuspHostReq))
         {
@@ -294,7 +292,7 @@ public class TenantMiddlewareSecurityTests
             afterSuspJwtRes.StatusCode.Should().Be(HttpStatusCode.PaymentRequired);
         }
 
-        // Reactivate TenantAlpha (still with swallowed deletes) -> immediate 200 OK.
+        // 3. Reactivate TenantAlpha -> immediate 200 OK, still zero cache operations.
         using (var activateReq = CreateRequest(HttpMethod.Put, $"https://mediqueue-api.runasp.net/api/tenants/{TenantAlphaId}/activate", superAdminToken))
         using (var activateRes = await client.SendAsync(activateReq))
         {
@@ -306,12 +304,17 @@ public class TenantMiddlewareSecurityTests
         {
             afterActRes.StatusCode.Should().Be(HttpStatusCode.OK);
         }
+
+        recordingCache.Operations.Should().BeEmpty();
     }
 
     [Fact]
-    public async Task CacheAndGenerationFailures_FallBackToAuthoritativeDatabase_AndNeverAuthorizeStaleSnapshots()
+    public async Task TotalCacheOutage_DoesNotAffectAuthoritativeDatabaseTenantLifecycleEnforcement()
     {
-        var faultCache = new FaultInjectableCacheDecorator();
+        var faultCache = new FaultInjectableCacheDecorator
+        {
+            ThrowOnAllOperations = true
+        };
         await using var factory = new SecurityWebAppFactory("Production", services =>
         {
             services.RemoveAll<ICacheService>();
@@ -321,55 +324,39 @@ public class TenantMiddlewareSecurityTests
 
         using var client = factory.CreateHttpsClient();
         var alphaToken = GenerateJwt(TenantAlphaId, "Admin", "alpha-admin@clinic.test");
+        var betaToken = GenerateJwt(TenantBetaId, "Admin", "beta-admin@clinic.test");
         var superAdminToken = GenerateSuperAdminJwt();
 
-        // 1. Warm cache at generation g1 while TenantAlpha is active.
-        using (var warmReq = CreateRequest(HttpMethod.Get, "https://clinic-alpha.mediqueue.com/api/auth/me", alphaToken))
-        using (var warmRes = await client.SendAsync(warmReq))
+        // 1. Active clinic succeeds even during a total Redis/cache outage.
+        using (var activeReq = CreateRequest(HttpMethod.Get, "https://clinic-alpha.mediqueue.com/api/auth/me", alphaToken))
+        using (var activeRes = await client.SendAsync(activeReq))
         {
-            warmRes.StatusCode.Should().Be(HttpStatusCode.OK);
+            activeRes.StatusCode.Should().Be(HttpStatusCode.OK);
         }
 
-        // 2. Simulate complete Redis outage DURING SuspendTenantCommand (AdvanceGenerationAsync throws AND RemoveAsync swallows),
-        //    followed immediately by Redis coming back online still holding stale generation g1 + IsActive=true!
-        faultCache.ThrowOnAdvanceGeneration = true;
-        faultCache.SwallowDeletes = true;
-
+        // 2. Suspend TenantAlpha during total cache outage -> succeeds and immediately enforces 402.
         using (var suspendReq = CreateRequest(HttpMethod.Put, $"https://mediqueue-api.runasp.net/api/tenants/{TenantAlphaId}/suspend", superAdminToken))
         using (var suspendRes = await client.SendAsync(suspendReq))
         {
             suspendRes.StatusCode.Should().Be(HttpStatusCode.OK);
         }
 
-        // Redis recovers with stale g1 still intact — InvalidationBarrier MUST force authoritative DB read -> 402!
-        faultCache.ThrowOnAdvanceGeneration = false;
-
-        using (var postRecoveryHostReq = CreateRequest(HttpMethod.Get, "https://clinic-alpha.mediqueue.com/api/auth/me", alphaToken))
-        using (var postRecoveryHostRes = await client.SendAsync(postRecoveryHostReq))
+        using (var postSuspHostReq = CreateRequest(HttpMethod.Get, "https://clinic-alpha.mediqueue.com/api/auth/me", alphaToken))
+        using (var postSuspHostRes = await client.SendAsync(postSuspHostReq))
         {
-            postRecoveryHostRes.StatusCode.Should().Be(HttpStatusCode.PaymentRequired);
+            postSuspHostRes.StatusCode.Should().Be(HttpStatusCode.PaymentRequired);
         }
 
-        using (var postRecoveryJwtReq = CreateRequest(HttpMethod.Get, "https://mediqueue-api.runasp.net/api/appointments", alphaToken))
-        using (var postRecoveryJwtRes = await client.SendAsync(postRecoveryJwtReq))
+        using (var postSuspJwtReq = CreateRequest(HttpMethod.Get, "https://mediqueue-api.runasp.net/api/appointments", alphaToken))
+        using (var postSuspJwtRes = await client.SendAsync(postSuspJwtReq))
         {
-            postRecoveryJwtRes.StatusCode.Should().Be(HttpStatusCode.PaymentRequired);
+            postSuspJwtRes.StatusCode.Should().Be(HttpStatusCode.PaymentRequired);
         }
 
-        // 3. Also test generation-read outage at request time (GetGenerationAsync throws): falls back to live DB cleanly.
-        faultCache.ThrowOnGetGeneration = true;
-
-        var betaToken = GenerateJwt(TenantBetaId, "Admin", "beta-admin@clinic.test");
-        using (var activeDbFallbackReq = CreateRequest(HttpMethod.Get, "https://clinic-beta.mediqueue.com/api/auth/me", betaToken))
-        using (var activeDbFallbackRes = await client.SendAsync(activeDbFallbackReq))
+        using (var activeBetaReq = CreateRequest(HttpMethod.Get, "https://clinic-beta.mediqueue.com/api/auth/me", betaToken))
+        using (var activeBetaRes = await client.SendAsync(activeBetaReq))
         {
-            activeDbFallbackRes.StatusCode.Should().Be(HttpStatusCode.OK);
-        }
-
-        using (var suspendedDbFallbackReq = CreateRequest(HttpMethod.Get, "https://clinic-alpha.mediqueue.com/api/auth/me", alphaToken))
-        using (var suspendedDbFallbackRes = await client.SendAsync(suspendedDbFallbackReq))
-        {
-            suspendedDbFallbackRes.StatusCode.Should().Be(HttpStatusCode.PaymentRequired);
+            activeBetaRes.StatusCode.Should().Be(HttpStatusCode.OK);
         }
     }
 
@@ -683,6 +670,242 @@ public class TenantMiddlewareSecurityTests
         }
     }
 
+    // ── 15. Design A Soft-Delete, Legacy SuperAdmin, TimeProvider & Fail-Closed ─
+
+    [Fact]
+    public async Task SoftDeletedTenant_Returns404OnExplicitHost_And403OnJwtAccessAndLogout()
+    {
+        await using var factory = new SecurityWebAppFactory("Production");
+        await SeedStandardTenantsAsync(factory);
+
+        var deletedTenantId = Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff");
+        using (var seedScope = factory.Services.CreateScope())
+        {
+            var db = seedScope.ServiceProvider.GetRequiredService<ClinicDbContext>();
+            var deleted = Tenant.Create("Deleted Clinic", "clinic-deleted", "del@mediqueue.test", TenantPlan.Pro, 30);
+            SetId(deleted, deletedTenantId);
+            deleted.SoftDelete();
+            db.Tenants.Add(deleted);
+            await db.SaveChangesAsync();
+        }
+
+        using var client = factory.CreateHttpsClient();
+        var deletedToken = GenerateJwt(deletedTenantId, "Admin", "del-admin@clinic.test");
+
+        using (var hostReq = CreateRequest(HttpMethod.Get, "https://clinic-deleted.mediqueue.com/api/appointments", deletedToken))
+        using (var hostRes = await client.SendAsync(hostReq))
+        {
+            hostRes.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        }
+
+        using (var jwtReq = CreateRequest(HttpMethod.Get, "https://mediqueue-api.runasp.net/api/appointments", deletedToken))
+        using (var jwtRes = await client.SendAsync(jwtReq))
+        {
+            jwtRes.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        }
+
+        using (var logoutReq = CreateRequest(HttpMethod.Post, "https://mediqueue-api.runasp.net/api/auth/logout", deletedToken))
+        using (var logoutRes = await client.SendAsync(logoutReq))
+        {
+            logoutRes.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        }
+    }
+
+    [Fact]
+    public async Task LegacySuperAdminTokenWithTenantId_AndClaimlessJwtOnExplicitHost_AreRejectedWith403()
+    {
+        await using var factory = new SecurityWebAppFactory("Production");
+        await SeedStandardTenantsAsync(factory);
+
+        using var client = factory.CreateHttpsClient();
+
+        // Legacy SuperAdmin token carrying TenantId is rejected on BOTH shared hosting /api/auth/me and clinic routes.
+        var legacySuperToken = GenerateJwt(TenantAlphaId, "SuperAdmin", "superadmin@platform.test");
+        foreach (var clinicUrl in new[]
+                 {
+                     "https://mediqueue-api.runasp.net/api/auth/me",
+                     "https://mediqueue-api.runasp.net/api/doctors",
+                     "https://clinic-alpha.mediqueue.com/api/auth/me"
+                 })
+        {
+            using var req = CreateRequest(HttpMethod.Get, clinicUrl, legacySuperToken);
+            using var res = await client.SendAsync(req);
+            res.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        }
+
+        // Claimless non-SuperAdmin JWT cannot inherit ExplicitHost in Production.
+        var claimlessToken = GenerateJwtWithRawTenantClaim(null, "Admin");
+        using (var explicitReq = CreateRequest(HttpMethod.Get, "https://clinic-alpha.mediqueue.com/api/appointments", claimlessToken))
+        using (var explicitRes = await client.SendAsync(explicitReq))
+        {
+            explicitRes.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        }
+    }
+
+    [Fact]
+    public async Task DeterministicTimeProvider_TransitionsExpiredTenantPastGraceImmediately_WithoutCacheWait()
+    {
+        var clock = new ManualTestTimeProvider(new DateTimeOffset(2026, 12, 15, 0, 0, 0, TimeSpan.Zero));
+        await using var factory = new SecurityWebAppFactory("Production", services =>
+        {
+            services.RemoveAll<TimeProvider>();
+            services.AddSingleton<TimeProvider>(clock);
+        });
+        await SeedStandardTenantsAsync(factory);
+
+        var timedTenantId = Guid.Parse("77777777-7777-7777-7777-777777777777");
+        using (var seedScope = factory.Services.CreateScope())
+        {
+            var db = seedScope.ServiceProvider.GetRequiredService<ClinicDbContext>();
+            var timed = Tenant.Create("Timed Clinic", "clinic-timed", "timed@mediqueue.test", TenantPlan.Basic, 1);
+            SetId(timed, timedTenantId);
+            // Align TrialEndsAt deterministically relative to fake clock (+1 day).
+            typeof(Tenant).GetProperty("TrialEndsAt")!.SetValue(timed, clock.GetUtcNow().UtcDateTime.AddDays(1));
+            db.Tenants.Add(timed);
+            await db.SaveChangesAsync();
+        }
+
+        using var client = factory.CreateHttpsClient();
+        var timedToken = GenerateJwt(timedTenantId, "Admin", "timed@clinic.test");
+
+        // Day 0: trial active -> 200 OK
+        using (var req1 = CreateRequest(HttpMethod.Get, "https://clinic-timed.mediqueue.com/api/auth/me", timedToken))
+        using (var res1 = await client.SendAsync(req1))
+        {
+            res1.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        // Day +2 (1 day past trial, inside 3-day grace) -> 200 OK
+        clock.Advance(TimeSpan.FromDays(2));
+        using (var req2 = CreateRequest(HttpMethod.Get, "https://clinic-timed.mediqueue.com/api/auth/me", timedToken))
+        using (var res2 = await client.SendAsync(req2))
+        {
+            res2.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        // Day +5 (4 days past trial, beyond 3-day grace) -> immediate 402
+        clock.Advance(TimeSpan.FromDays(3));
+        using (var req3 = CreateRequest(HttpMethod.Get, "https://clinic-timed.mediqueue.com/api/auth/me", timedToken))
+        using (var res3 = await client.SendAsync(req3))
+        {
+            res3.StatusCode.Should().Be(HttpStatusCode.PaymentRequired);
+        }
+    }
+
+    [Fact]
+    public async Task VerifiedTenant_ReusedOnMatchingHostAndJwt_SkippedOnDifferentJwt_AndClearedOnClear()
+    {
+        await using var factory = new SecurityWebAppFactory("Production");
+        await SeedStandardTenantsAsync(factory);
+
+        using var scope = factory.Services.CreateScope();
+        var innerRepo = scope.ServiceProvider.GetRequiredService<ITenantRepository>();
+        var countingRepo = new CountingTenantRepository(innerRepo);
+        var tenantCtx = new TenantContext();
+
+        var resolution = new TenantResolutionMiddleware(
+            _ => Task.CompletedTask,
+            NullLogger<TenantResolutionMiddleware>.Instance,
+            new StubEnvironment("Development"));
+
+        var access = new TenantAccessMiddleware(
+            _ => Task.CompletedTask,
+            NullLogger<TenantAccessMiddleware>.Instance);
+
+        // 1. ExplicitHost ("clinic-alpha") + matching JWT (TenantAlphaId) -> 1 GetBySubdomainAsync, 0 GetByIdAsync.
+        var matchHttp = new DefaultHttpContext();
+        matchHttp.Request.Host = new HostString("clinic-alpha.mediqueue.com");
+        matchHttp.Request.Method = "GET";
+        matchHttp.Request.Path = "/api/appointments";
+        matchHttp.User = CreatePrincipal(TenantAlphaId, "Admin");
+
+        await resolution.InvokeAsync(matchHttp, tenantCtx, countingRepo, TimeProvider.System);
+        tenantCtx.VerifiedTenant.Should().NotBeNull();
+        tenantCtx.VerifiedTenant!.Id.Should().Be(TenantAlphaId);
+
+        await access.InvokeAsync(matchHttp, tenantCtx, tenantCtx, countingRepo, TimeProvider.System);
+        countingRepo.GetBySubdomainCalls.Should().Be(1);
+        countingRepo.GetByIdCalls.Should().Be(0);
+
+        // 2. ImplicitDevDefault ("dev") + TenantBeta JWT -> VerifiedTenant (DevTenant) NOT reused; calls GetByIdAsync(TenantBetaId).
+        var devHttp = new DefaultHttpContext();
+        devHttp.Request.Host = new HostString("localhost");
+        devHttp.Request.Method = "GET";
+        devHttp.Request.Path = "/api/appointments";
+        devHttp.User = CreatePrincipal(TenantBetaId, "Admin");
+
+        await resolution.InvokeAsync(devHttp, tenantCtx, countingRepo, TimeProvider.System);
+        tenantCtx.VerifiedTenant!.Id.Should().Be(DevTenantId);
+
+        await access.InvokeAsync(devHttp, tenantCtx, tenantCtx, countingRepo, TimeProvider.System);
+        countingRepo.GetByIdCalls.Should().Be(1);
+        tenantCtx.TenantId.Should().Be(TenantBetaId);
+
+        // 3. Clear() resets all tenant state including VerifiedTenant.
+        tenantCtx.Clear();
+        tenantCtx.TenantId.Should().Be(Guid.Empty);
+        tenantCtx.Subdomain.Should().BeEmpty();
+        tenantCtx.Source.Should().Be(TenantResolutionSource.Unresolved);
+        tenantCtx.VerifiedTenant.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Middlewares_FailClosedWithSanitized500OnDbErrors_PropagateCancellation_AndPassThroughDownstreamExceptions()
+    {
+        var tenantCtx = new TenantContext();
+        tenantCtx.SetTenant(TenantAlphaId, "clinic-alpha", TenantResolutionSource.ExplicitHost);
+
+        var throwingRepo = new ThrowingTenantRepository(new InvalidOperationException("SQL host=internal-secret-db"));
+        var resMiddleware = new TenantResolutionMiddleware(
+            _ => Task.CompletedTask,
+            NullLogger<TenantResolutionMiddleware>.Instance,
+            new StubEnvironment("Production"));
+
+        var resHttp = new DefaultHttpContext();
+        resHttp.Response.Body = new System.IO.MemoryStream();
+        resHttp.Request.Host = new HostString("clinic-alpha.mediqueue.com");
+        resHttp.Request.Method = "GET";
+        resHttp.Request.Path = "/api/appointments";
+
+        await resMiddleware.InvokeAsync(resHttp, tenantCtx, throwingRepo, TimeProvider.System);
+        resHttp.Response.StatusCode.Should().Be(StatusCodes.Status500InternalServerError);
+        tenantCtx.TenantId.Should().Be(Guid.Empty);
+        tenantCtx.VerifiedTenant.Should().BeNull();
+        resHttp.Response.Body.Position = 0;
+        var resBody = await new System.IO.StreamReader(resHttp.Response.Body).ReadToEndAsync();
+        resBody.Should().NotContain("internal-secret-db");
+
+        // OperationCanceledException propagates out of TenantAccessMiddleware.
+        var cancelRepo = new ThrowingTenantRepository(new OperationCanceledException());
+        var accessCancel = new TenantAccessMiddleware(
+            _ => Task.CompletedTask,
+            NullLogger<TenantAccessMiddleware>.Instance);
+        var cancelHttp = new DefaultHttpContext();
+        cancelHttp.Request.Method = "GET";
+        cancelHttp.Request.Path = "/api/appointments";
+        cancelHttp.User = CreatePrincipal(TenantBetaId, "Admin");
+
+        Func<Task> cancelAct = () => accessCancel.InvokeAsync(cancelHttp, tenantCtx, tenantCtx, cancelRepo, TimeProvider.System);
+        await cancelAct.Should().ThrowAsync<OperationCanceledException>();
+
+        // Downstream exceptions from _next propagate outside the middleware try/catch.
+        var downstreamAccess = new TenantAccessMiddleware(
+            _ => throw new InvalidTimeZoneException("downstream-boom"),
+            NullLogger<TenantAccessMiddleware>.Instance);
+        var dsHttp = new DefaultHttpContext();
+        dsHttp.Request.Method = "GET";
+        dsHttp.Request.Path = "/api/appointments";
+        dsHttp.User = CreatePrincipal(TenantAlphaId, "Admin");
+
+        await using var factory = new SecurityWebAppFactory("Production");
+        await SeedStandardTenantsAsync(factory);
+        using var scope = factory.Services.CreateScope();
+        var realRepo = scope.ServiceProvider.GetRequiredService<ITenantRepository>();
+
+        Func<Task> dsAct = () => downstreamAccess.InvokeAsync(dsHttp, tenantCtx, tenantCtx, realRepo, TimeProvider.System);
+        await dsAct.Should().ThrowAsync<InvalidTimeZoneException>();
+    }
+
     // ══════════════════════════════════════════════════════════════════════════
     // Test Infrastructure & Helpers
     // ══════════════════════════════════════════════════════════════════════════
@@ -967,61 +1190,147 @@ public class TenantMiddlewareSecurityTests
         }
     }
 
-    private sealed class SwallowingDeleteMemoryCacheDecorator : ICacheService
+    private sealed class RecordingCacheDecorator : ICacheService
     {
         private readonly MemoryCacheService _inner = new(new MemoryCache(new MemoryCacheOptions()));
         public volatile bool SwallowDeletes;
-        public ConcurrentBag<string> SwallowedDeleteKeys { get; } = [];
+        public ConcurrentBag<string> Operations { get; } = [];
 
-        public Task<T?> GetAsync<T>(string key) => _inner.GetAsync<T>(key);
-        public Task SetAsync<T>(string key, T value, TimeSpan expiry) => _inner.SetAsync(key, value, expiry);
+        public Task<T?> GetAsync<T>(string key)
+        {
+            Operations.Add($"GET:{key}");
+            return _inner.GetAsync<T>(key);
+        }
+
+        public Task SetAsync<T>(string key, T value, TimeSpan expiry)
+        {
+            Operations.Add($"SET:{key}");
+            return _inner.SetAsync(key, value, expiry);
+        }
 
         public Task RemoveAsync(string key)
         {
-            if (SwallowDeletes)
-            {
-                SwallowedDeleteKeys.Add(key);
-                return Task.CompletedTask; // Silently swallowed without throwing!
-            }
-            return _inner.RemoveAsync(key);
+            Operations.Add($"REMOVE:{key}");
+            return SwallowDeletes ? Task.CompletedTask : _inner.RemoveAsync(key);
         }
 
         public Task RemoveByPrefixAsync(string prefix)
         {
-            if (SwallowDeletes)
-                return Task.CompletedTask;
-            return _inner.RemoveByPrefixAsync(prefix);
+            Operations.Add($"REMOVE_PREFIX:{prefix}");
+            return SwallowDeletes ? Task.CompletedTask : _inner.RemoveByPrefixAsync(prefix);
         }
 
-        public Task<string> GetGenerationAsync(string generationKey) => _inner.GetGenerationAsync(generationKey);
-        public Task<string> AdvanceGenerationAsync(string generationKey) => _inner.AdvanceGenerationAsync(generationKey);
+        public Task<string> GetGenerationAsync(string generationKey)
+        {
+            Operations.Add($"GET_GEN:{generationKey}");
+            return _inner.GetGenerationAsync(generationKey);
+        }
+
+        public Task<string> AdvanceGenerationAsync(string generationKey)
+        {
+            Operations.Add($"ADV_GEN:{generationKey}");
+            return _inner.AdvanceGenerationAsync(generationKey);
+        }
     }
 
     private sealed class FaultInjectableCacheDecorator : ICacheService
     {
         private readonly MemoryCacheService _inner = new(new MemoryCache(new MemoryCacheOptions()));
-        public volatile bool SwallowDeletes;
-        public volatile bool ThrowOnAdvanceGeneration;
-        public volatile bool ThrowOnGetGeneration;
+        public volatile bool ThrowOnAllOperations;
 
-        public Task<T?> GetAsync<T>(string key) => _inner.GetAsync<T>(key);
-        public Task SetAsync<T>(string key, T value, TimeSpan expiry) => _inner.SetAsync(key, value, expiry);
+        public Task<T?> GetAsync<T>(string key)
+            => ThrowOnAllOperations
+                ? Task.FromException<T?>(new TimeoutException("Simulated Redis Get timeout"))
+                : _inner.GetAsync<T>(key);
+
+        public Task SetAsync<T>(string key, T value, TimeSpan expiry)
+            => ThrowOnAllOperations
+                ? Task.FromException(new TimeoutException("Simulated Redis Set timeout"))
+                : _inner.SetAsync(key, value, expiry);
 
         public Task RemoveAsync(string key)
-            => SwallowDeletes ? Task.CompletedTask : _inner.RemoveAsync(key);
+            => ThrowOnAllOperations
+                ? Task.FromException(new TimeoutException("Simulated Redis Remove timeout"))
+                : _inner.RemoveAsync(key);
 
         public Task RemoveByPrefixAsync(string prefix)
-            => SwallowDeletes ? Task.CompletedTask : _inner.RemoveByPrefixAsync(prefix);
+            => ThrowOnAllOperations
+                ? Task.FromException(new TimeoutException("Simulated Redis RemoveByPrefix timeout"))
+                : _inner.RemoveByPrefixAsync(prefix);
 
         public Task<string> GetGenerationAsync(string generationKey)
-            => ThrowOnGetGeneration
+            => ThrowOnAllOperations
                 ? Task.FromException<string>(new TimeoutException("Simulated Redis GetGeneration timeout"))
                 : _inner.GetGenerationAsync(generationKey);
 
         public Task<string> AdvanceGenerationAsync(string generationKey)
-            => ThrowOnAdvanceGeneration
+            => ThrowOnAllOperations
                 ? Task.FromException<string>(new TimeoutException("Simulated Redis AdvanceGeneration timeout"))
                 : _inner.AdvanceGenerationAsync(generationKey);
+    }
+
+    private sealed class ManualTestTimeProvider : TimeProvider
+    {
+        private long _utcTicks;
+
+        public ManualTestTimeProvider(DateTimeOffset startUtc)
+            => _utcTicks = startUtc.UtcTicks;
+
+        public void Advance(TimeSpan delta)
+            => Interlocked.Add(ref _utcTicks, delta.Ticks);
+
+        public override DateTimeOffset GetUtcNow()
+            => new(Interlocked.Read(ref _utcTicks), TimeSpan.Zero);
+    }
+
+    private sealed class StubEnvironment : IHostEnvironment
+    {
+        public StubEnvironment(string environmentName) => EnvironmentName = environmentName;
+        public string EnvironmentName { get; set; }
+        public string ApplicationName { get; set; } = "MediQueue.API";
+        public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+        public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = null!;
+    }
+
+    private sealed class CountingTenantRepository : ITenantRepository
+    {
+        private readonly ITenantRepository _inner;
+        public int GetByIdCalls { get; private set; }
+        public int GetBySubdomainCalls { get; private set; }
+
+        public CountingTenantRepository(ITenantRepository inner) => _inner = inner;
+
+        public Task<Tenant?> GetByIdAsync(Guid id, CancellationToken ct = default)
+        {
+            GetByIdCalls++;
+            return _inner.GetByIdAsync(id, ct);
+        }
+
+        public Task<Tenant?> GetBySubdomainAsync(string subdomain, CancellationToken ct = default)
+        {
+            GetBySubdomainCalls++;
+            return _inner.GetBySubdomainAsync(subdomain, ct);
+        }
+
+        public Task<bool> SubdomainExistsAsync(string subdomain, CancellationToken ct = default) => _inner.SubdomainExistsAsync(subdomain, ct);
+        public Task AddAsync(Tenant tenant, CancellationToken ct = default) => _inner.AddAsync(tenant, ct);
+        public Task UpdateAsync(Tenant tenant, CancellationToken ct = default) => _inner.UpdateAsync(tenant, ct);
+        public Task<bool> SetActiveStatusAsync(Guid id, bool isActive, DateTime utcNow, CancellationToken ct = default) => _inner.SetActiveStatusAsync(id, isActive, utcNow, ct);
+        public Task<IReadOnlyList<Tenant>> GetAllAsync(CancellationToken ct = default) => _inner.GetAllAsync(ct);
+    }
+
+    private sealed class ThrowingTenantRepository : ITenantRepository
+    {
+        private readonly Exception _exception;
+        public ThrowingTenantRepository(Exception exception) => _exception = exception;
+
+        public Task<Tenant?> GetByIdAsync(Guid id, CancellationToken ct = default) => Task.FromException<Tenant?>(_exception);
+        public Task<Tenant?> GetBySubdomainAsync(string subdomain, CancellationToken ct = default) => Task.FromException<Tenant?>(_exception);
+        public Task<bool> SubdomainExistsAsync(string subdomain, CancellationToken ct = default) => Task.FromException<bool>(_exception);
+        public Task AddAsync(Tenant tenant, CancellationToken ct = default) => Task.FromException(_exception);
+        public Task UpdateAsync(Tenant tenant, CancellationToken ct = default) => Task.FromException(_exception);
+        public Task<bool> SetActiveStatusAsync(Guid id, bool isActive, DateTime utcNow, CancellationToken ct = default) => Task.FromException<bool>(_exception);
+        public Task<IReadOnlyList<Tenant>> GetAllAsync(CancellationToken ct = default) => Task.FromException<IReadOnlyList<Tenant>>(_exception);
     }
 }
 
