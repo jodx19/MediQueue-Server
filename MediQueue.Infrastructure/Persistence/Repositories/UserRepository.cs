@@ -1,6 +1,8 @@
 // e:\ITI\MY-Projects\MediQueue EMR Clinic System\MediQueue.Server\MediQueue.Infrastructure\Persistence\Repositories\UserRepository.cs
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using MediQueue.Domain.Entities;
@@ -23,6 +25,19 @@ public class UserRepository : IUserRepository
         return await _context.Set<AppUser>()
             .AsNoTracking()
             .FirstOrDefaultAsync(u => u.Id == id);
+    }
+
+    public async Task<AppUser?> GetByIdForLogoutAsync(Guid id, CancellationToken ct = default)
+    {
+        // Dedicated logout lookup: SuperAdmin JWTs omit TenantId so TenantContext is
+        // cleared (CurrentTenantId == Guid.Empty), while seeded/legacy SuperAdmin rows
+        // still carry a TenantId. Preserve !IsDeleted explicitly because IgnoreQueryFilters()
+        // bypasses both tenant and soft-delete filters.
+        return await _context.Set<AppUser>()
+            .IgnoreQueryFilters()
+            .Where(u => !u.IsDeleted)
+            .AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == id, ct);
     }
 
     public async Task<AppUser?> GetByUsernameAsync(string username)

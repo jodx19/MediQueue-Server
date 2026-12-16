@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FluentAssertions;
 using MediQueue.IntegrationTests.Infrastructure;
 using Xunit;
@@ -76,5 +77,33 @@ public class AuthControllerTests : IClassFixture<TestWebAppFactory>
         var response = await authClient.GetAsync("/api/auth/me");
 
         response.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task GetCurrentUser_ReturnsApiResponseEnvelopeWithCurrentUserClaims()
+    {
+        var adminClient = _factory.CreateAuthenticatedClient("Admin");
+        var adminResponse = await adminClient.GetAsync("/api/auth/me");
+        adminResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var adminEnvelope = await adminResponse.Content.ReadFromJsonAsync<JsonElement>();
+        adminEnvelope.GetProperty("isSuccess").GetBoolean().Should().BeTrue();
+        var adminData = adminEnvelope.GetProperty("data");
+        adminData.GetProperty("userId").GetGuid().Should().NotBeEmpty();
+        adminData.GetProperty("username").GetString().Should().Be("test-admin@mediqueue.com");
+        adminData.GetProperty("role").GetString().Should().Be("Admin");
+        adminData.GetProperty("tenantId").GetGuid().Should().NotBeEmpty();
+
+        var patientClient = _factory.CreateAuthenticatedClient("Patient");
+        var patientResponse = await patientClient.GetAsync("/api/auth/me");
+        patientResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var patientEnvelope = await patientResponse.Content.ReadFromJsonAsync<JsonElement>();
+        patientEnvelope.GetProperty("isSuccess").GetBoolean().Should().BeTrue();
+        var patientData = patientEnvelope.GetProperty("data");
+        patientData.GetProperty("userId").GetGuid().Should().NotBeEmpty();
+        patientData.GetProperty("username").GetString().Should().Be("test-patient@mediqueue.com");
+        patientData.GetProperty("role").GetString().Should().Be("Patient");
+        patientData.GetProperty("tenantId").GetGuid().Should().NotBeEmpty();
     }
 }

@@ -51,6 +51,51 @@ public class TenantRepository : ITenantRepository
         return Task.CompletedTask;
     }
 
+    public async Task<bool> SetActiveStatusAsync(
+        Guid id,
+        bool isActive,
+        DateTime utcNow,
+        CancellationToken ct = default)
+    {
+        if (id == Guid.Empty)
+            return false;
+
+        if (_context.Database.IsRelational())
+        {
+            var updatedRows = await _context.Tenants
+                .IgnoreQueryFilters()
+                .Where(t => t.Id == id && !t.IsDeleted)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(t => t.IsActive, isActive)
+                    .SetProperty(t => t.UpdatedAt, utcNow),
+                    ct);
+
+            return updatedRows > 0;
+        }
+
+        // EF Core InMemory does not support ExecuteUpdateAsync; update only the
+        // two targeted columns on a tracked entity so unrelated fields are never overwritten.
+        var tenant = await _context.Tenants
+            .IgnoreQueryFilters()
+            .FirstOrDefaultAsync(t => t.Id == id && !t.IsDeleted, ct);
+
+        if (tenant is null)
+            return false;
+
+        if (isActive)
+            tenant.Activate();
+        else
+            tenant.Suspend();
+
+        var entry = _context.Entry(tenant);
+        entry.Property(t => t.UpdatedAt).CurrentValue = utcNow;
+        entry.Property(t => t.IsActive).IsModified = true;
+        entry.Property(t => t.UpdatedAt).IsModified = true;
+
+        await _context.SaveChangesAsync(ct);
+        return true;
+    }
+
     public async Task<IReadOnlyList<Tenant>> GetAllAsync(
         CancellationToken ct = default)
         => await _context.Tenants

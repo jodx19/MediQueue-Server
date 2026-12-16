@@ -46,7 +46,7 @@ public class AuditLogBehavior<TRequest, TResponse> : IPipelineBehavior<TRequest,
         }
 
         var requestName = typeof(TRequest).Name;
-        var tenantId = _tenantContext.TenantId != Guid.Empty ? _tenantContext.TenantId : _currentUserService.TenantId;
+        var tenantId = _currentUserService.TenantId != Guid.Empty ? _currentUserService.TenantId : _tenantContext.TenantId;
         var userId = _currentUserService.UserId;
         var userEmail = _currentUserService.Email;
         var userRole = _currentUserService.Role;

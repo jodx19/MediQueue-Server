@@ -42,8 +42,17 @@ public class Tenant : BaseEntity
         return tenant;
     }
 
-    public void Activate() => IsActive = true;
-    public void Suspend() => IsActive = false;
+    public void Activate()
+    {
+        IsActive = true;
+        SetUpdated();
+    }
+
+    public void Suspend()
+    {
+        IsActive = false;
+        SetUpdated();
+    }
 
     /// <summary>
     /// Change the subscription plan (upgrade/downgrade). Quota checks read
@@ -54,6 +63,7 @@ public class Tenant : BaseEntity
         if (!Enum.IsDefined(typeof(TenantPlan), plan))
             throw new DomainException("Unknown subscription plan.", "INVALID_PLAN");
         Plan = plan;
+        SetUpdated();
     }
 
     /// <summary>
@@ -65,18 +75,26 @@ public class Tenant : BaseEntity
     {
         if (months <= 0)
             throw new DomainException("Subscription must be at least one month.", "INVALID_SUBSCRIPTION");
-        var start = SubscriptionEndsAt.HasValue && SubscriptionEndsAt.Value > DateTime.UtcNow
+        var now = DateTime.UtcNow;
+        var start = SubscriptionEndsAt.HasValue && SubscriptionEndsAt.Value > now
             ? SubscriptionEndsAt.Value
-            : DateTime.UtcNow;
+            : now;
         SubscriptionEndsAt = start.AddMonths(months);
+        SetUpdated();
     }
 
     public bool IsTrialActive()
-        => TrialEndsAt > DateTime.UtcNow;
+        => IsTrialActive(DateTime.UtcNow);
+
+    public bool IsTrialActive(DateTime utcNow)
+        => TrialEndsAt > utcNow;
 
     public bool IsSubscriptionActive()
+        => IsSubscriptionActive(DateTime.UtcNow);
+
+    public bool IsSubscriptionActive(DateTime utcNow)
         => SubscriptionEndsAt.HasValue &&
-           SubscriptionEndsAt.Value > DateTime.UtcNow;
+           SubscriptionEndsAt.Value > utcNow;
 
     /// <summary>
     /// Grace window granted AFTER the trial/subscription has lapsed: the clinic
@@ -86,18 +104,20 @@ public class Tenant : BaseEntity
 
     /// <summary>
     /// True when neither trial nor subscription is currently active, but
-    /// <see cref="CanAccess"/> is still allowed because at least one of them
-    /// lapsed less than <see cref="GracePeriod"/> ago.
+    /// <see cref="CanAccess()"/> is still allowed because at least one of them
+    /// lapsed no more than <see cref="GracePeriod"/> ago.
     /// </summary>
     public bool IsInGracePeriod()
+        => IsInGracePeriod(DateTime.UtcNow);
+
+    public bool IsInGracePeriod(DateTime utcNow)
     {
-        if (IsTrialActive() || IsSubscriptionActive())
+        if (IsTrialActive(utcNow) || IsSubscriptionActive(utcNow))
             return false;
 
-        var now = DateTime.UtcNow;
-        var trialInGrace = now <= TrialEndsAt + GracePeriod;
+        var trialInGrace = utcNow <= TrialEndsAt + GracePeriod;
         var subscriptionInGrace = SubscriptionEndsAt.HasValue &&
-                                  now <= SubscriptionEndsAt.Value + GracePeriod;
+                                  utcNow <= SubscriptionEndsAt.Value + GracePeriod;
         return trialInGrace || subscriptionInGrace;
     }
 
@@ -105,8 +125,11 @@ public class Tenant : BaseEntity
     /// When the grace window ends (null while trial/subscription is still running).
     /// </summary>
     public DateTime? GracePeriodEndsAt()
+        => GracePeriodEndsAt(DateTime.UtcNow);
+
+    public DateTime? GracePeriodEndsAt(DateTime utcNow)
     {
-        if (!IsInGracePeriod())
+        if (!IsInGracePeriod(utcNow))
             return null;
 
         var trialEnd = TrialEndsAt + GracePeriod;
@@ -117,5 +140,10 @@ public class Tenant : BaseEntity
     }
 
     public bool CanAccess()
-        => IsActive && (IsTrialActive() || IsSubscriptionActive() || IsInGracePeriod());
+        => CanAccess(DateTime.UtcNow);
+
+    public bool CanAccess(DateTime utcNow)
+        => !IsDeleted &&
+           IsActive &&
+           (IsTrialActive(utcNow) || IsSubscriptionActive(utcNow) || IsInGracePeriod(utcNow));
 }

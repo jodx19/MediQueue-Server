@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Primitives;
 using MediatR;
@@ -411,7 +412,22 @@ public class CacheIsolationTests
         tokenService.Setup(t => t.GenerateJwtToken(userB)).Returns("jwt-b");
         tokenService.Setup(t => t.GenerateRefreshToken()).Returns("refresh-b");
 
-        var handler = new PatientLoginCommandHandler(uow.Object, tokenService.Object, cache, currentUser);
+        var activeTenantA = Tenant.Create("Clinic A", "clinic-a", "a@test.local", TenantPlan.Pro, 30);
+        typeof(Tenant).BaseType!.GetProperty("Id")!.SetValue(activeTenantA, TenantA);
+        var activeTenantB = Tenant.Create("Clinic B", "clinic-b", "b@test.local", TenantPlan.Pro, 30);
+        typeof(Tenant).BaseType!.GetProperty("Id")!.SetValue(activeTenantB, TenantB);
+
+        var tenantRepo = new Mock<ITenantRepository>();
+        tenantRepo.Setup(r => r.GetByIdAsync(TenantA, It.IsAny<CancellationToken>())).ReturnsAsync(activeTenantA);
+        tenantRepo.Setup(r => r.GetByIdAsync(TenantB, It.IsAny<CancellationToken>())).ReturnsAsync(activeTenantB);
+
+        var handler = new PatientLoginCommandHandler(
+            uow.Object,
+            tokenService.Object,
+            cache,
+            currentUser,
+            tenantRepo.Object,
+            TimeProvider.System);
 
         // 5 failed attempts in Tenant A trigger lockout for Tenant A
         for (int i = 0; i < 5; i++)
@@ -1048,9 +1064,16 @@ public class CacheIsolationTests
         var cacheMock = new Mock<ICacheService>(MockBehavior.Strict);
         var uowMock = new Mock<IUnitOfWork>(MockBehavior.Strict);
         var tokenMock = new Mock<ITokenService>(MockBehavior.Strict);
+        var tenantRepoMock = new Mock<ITenantRepository>(MockBehavior.Strict);
         var currentUser = new MutableCurrentUserService(Guid.Empty);
 
-        var handler = new PatientLoginCommandHandler(uowMock.Object, tokenMock.Object, cacheMock.Object, currentUser);
+        var handler = new PatientLoginCommandHandler(
+            uowMock.Object,
+            tokenMock.Object,
+            cacheMock.Object,
+            currentUser,
+            tenantRepoMock.Object,
+            TimeProvider.System);
         var result = await handler.Handle(
             new PatientLoginCommand { MRN = "MRN-001", DateOfBirth = new DateOnly(1990, 1, 1) },
             CancellationToken.None);
@@ -1100,6 +1123,7 @@ public class CacheIsolationTests
         var replicaEndpoint = new DnsEndPoint("redis-replica", 6379);
 
         var primaryServer = new Mock<IServer>();
+        primaryServer.SetupGet(s => s.IsConnected).Returns(true);
         primaryServer.SetupGet(s => s.IsReplica).Returns(false);
         string? capturedPattern = null;
         primaryServer.Setup(s => s.Keys(
@@ -1268,21 +1292,6 @@ public class CacheIsolationTests
         // 5. int (PatientLoginCommand attempt counter)
         await redisCache.SetAsync("k:attempts", 4, TimeSpan.FromMinutes(15));
         (await redisCache.GetAsync<int>("k:attempts")).Should().Be(4);
-
-        // 6. TenantCacheEntry (TenantResolutionMiddleware snapshot)
-        var tenantEntry = new TenantCacheEntry
-        {
-            TenantId = TenantA,
-            TenantSlug = "clinic-alpha",
-            IsActive = true,
-            TrialEndsAt = DateTime.UtcNow.AddDays(10),
-            SubscriptionEndsAt = null
-        };
-        await redisCache.SetAsync("k:tenant", tenantEntry, TimeSpan.FromMinutes(5));
-        var rtTenant = await redisCache.GetAsync<TenantCacheEntry>("k:tenant");
-        rtTenant.Should().NotBeNull();
-        rtTenant.Should().BeEquivalentTo(tenantEntry);
-        rtTenant!.CanAccess().Should().BeTrue();
     }
 
     [Fact]
@@ -1684,13 +1693,19 @@ public class CacheIsolationTests
             .Handle(new SearchPatientsQuery("FailSafe", 1, 20), CancellationToken.None);
         preWriteRes.IsSuccess.Should().BeTrue();
 
-        // Case C: Generation store fails during AdvanceGenerationAsync -> exception surfaces (not silently swallowed)
+        // Case C: Raw AdvanceGenerationAsync still surfaces store failure (strict contract),
+        // while post-commit InvalidatePatientSearchAsync absorbs & logs the warning cleanly (Unit 6).
         var failingAdvanceCache = new Mock<ICacheService>(MockBehavior.Strict);
         failingAdvanceCache.Setup(c => c.AdvanceGenerationAsync(It.IsAny<string>()))
             .ThrowsAsync(new TimeoutException("Redis unavailable during advance"));
 
-        var act = () => failingAdvanceCache.Object.InvalidatePatientSearchAsync(TenantA);
-        await act.Should().ThrowAsync<TimeoutException>().WithMessage("*advance*");
+        TenantScopedCacheKeys.TryPatientSearchGenerationKey(TenantA, out var patGenKey).Should().BeTrue();
+        var rawAct = () => failingAdvanceCache.Object.AdvanceGenerationAsync(patGenKey);
+        await rawAct.Should().ThrowAsync<TimeoutException>().WithMessage("*advance*");
+
+        var logger = new RecordingLogger();
+        await failingAdvanceCache.Object.InvalidatePatientSearchAsync(TenantA, logger);
+        logger.Warnings.Should().ContainSingle(w => w.Contains(patGenKey, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -2415,8 +2430,453 @@ public class CacheIsolationTests
     }
 
     // ══════════════════════════════════════════════════════════════════════════
+    // 10. Phase G2 — Units 3–6 (Redis Hardening, VisitFinalized Persistence,
+    //     DeactivatePatient Cascade Invalidation & Post-Commit Resilience)
+    // ══════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public async Task RedisCacheService_RemoveByPrefix_SkipsDisconnectedServers_BatchesDeletes_AndContinuesPastFailedEndpoint()
+    {
+        var dbMock = new Mock<IDatabase>();
+        dbMock.SetupGet(d => d.Database).Returns(0);
+
+        var deletedBatchSizes = new List<int>();
+        dbMock.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey[]>(), It.IsAny<CommandFlags>()))
+            .Callback<RedisKey[], CommandFlags>((keys, _) => deletedBatchSizes.Add(keys.Length))
+            .ReturnsAsync((RedisKey[] keys, CommandFlags _) => keys.Length);
+
+        var disconnectedEp = new DnsEndPoint("redis-down", 6379);
+        var failingEp = new DnsEndPoint("redis-failing", 6379);
+        var healthyEp = new DnsEndPoint("redis-healthy", 6379);
+
+        var disconnectedServer = new Mock<IServer>();
+        disconnectedServer.SetupGet(s => s.IsConnected).Returns(false);
+        disconnectedServer.SetupGet(s => s.IsReplica).Returns(false);
+
+        var failingServer = new Mock<IServer>();
+        failingServer.SetupGet(s => s.IsConnected).Returns(true);
+        failingServer.SetupGet(s => s.IsReplica).Returns(false);
+        failingServer.SetupGet(s => s.ServerType).Returns(ServerType.Standalone);
+        failingServer.Setup(s => s.Keys(0, It.IsAny<RedisValue>(), It.IsAny<int>(), It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()))
+            .Throws(new RedisConnectionException(ConnectionFailureType.SocketFailure, "Transient node drop"));
+
+        var healthyKeys = Enumerable.Range(0, 235).Select(i => new RedisKey($"mq:t:a:key:{i}")).ToArray();
+        var healthyServer = new Mock<IServer>();
+        healthyServer.SetupGet(s => s.IsConnected).Returns(true);
+        healthyServer.SetupGet(s => s.IsReplica).Returns(false);
+        healthyServer.SetupGet(s => s.ServerType).Returns(ServerType.Standalone);
+        healthyServer.Setup(s => s.Keys(0, It.IsAny<RedisValue>(), It.IsAny<int>(), It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()))
+            .Returns(healthyKeys);
+
+        var muxMock = new Mock<IConnectionMultiplexer>();
+        muxMock.Setup(m => m.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(dbMock.Object);
+        muxMock.Setup(m => m.GetEndPoints(It.IsAny<bool>())).Returns([disconnectedEp, failingEp, healthyEp]);
+        muxMock.Setup(m => m.GetServer(disconnectedEp, It.IsAny<object>())).Returns(disconnectedServer.Object);
+        muxMock.Setup(m => m.GetServer(failingEp, It.IsAny<object>())).Returns(failingServer.Object);
+        muxMock.Setup(m => m.GetServer(healthyEp, It.IsAny<object>())).Returns(healthyServer.Object);
+
+        var logger = new RecordingLogger<RedisCacheService>();
+        var service = new RedisCacheService(muxMock.Object, logger);
+
+        // Whitespace prefix must never scan
+        await service.RemoveByPrefixAsync("   ");
+        muxMock.Verify(m => m.GetEndPoints(It.IsAny<bool>()), Times.Never);
+
+        // Connected healthy primary is drained in bounded batches (100, 100, 35) despite failing & disconnected siblings
+        await service.RemoveByPrefixAsync("mq:t:a:");
+
+        disconnectedServer.Verify(s => s.Keys(It.IsAny<int>(), It.IsAny<RedisValue>(), It.IsAny<int>(), It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()), Times.Never);
+        deletedBatchSizes.Should().Equal([100, 100, 35]);
+        logger.Warnings.Should().ContainSingle(w => w.Contains("redis-failing", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RedisCacheService_RemoveByPrefix_ClusterTopologyAndCrossSlotFallback_DeletePerKeySafely()
+    {
+        // ── Subcase A: Cluster server deletes per-key (never multi-key DEL) ──
+        {
+            var dbMock = new Mock<IDatabase>();
+            dbMock.SetupGet(d => d.Database).Returns(0);
+            var singleDeletes = new ConcurrentBag<string>();
+            dbMock.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
+                .Callback<RedisKey, CommandFlags>((k, _) => singleDeletes.Add(k.ToString()))
+                .ReturnsAsync(true);
+
+            var clusterEp = new DnsEndPoint("redis-cluster-1", 6379);
+            var clusterServer = new Mock<IServer>();
+            clusterServer.SetupGet(s => s.IsConnected).Returns(true);
+            clusterServer.SetupGet(s => s.IsReplica).Returns(false);
+            clusterServer.SetupGet(s => s.ServerType).Returns(ServerType.Cluster);
+            clusterServer.Setup(s => s.Keys(0, It.IsAny<RedisValue>(), It.IsAny<int>(), It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()))
+                .Returns([new RedisKey("mq:t:a:1"), new RedisKey("mq:t:a:2"), new RedisKey("mq:t:a:3")]);
+
+            var muxMock = new Mock<IConnectionMultiplexer>();
+            muxMock.Setup(m => m.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(dbMock.Object);
+            muxMock.Setup(m => m.GetEndPoints(It.IsAny<bool>())).Returns([clusterEp]);
+            muxMock.Setup(m => m.GetServer(clusterEp, It.IsAny<object>())).Returns(clusterServer.Object);
+
+            var service = new RedisCacheService(muxMock.Object);
+            await service.RemoveByPrefixAsync("mq:t:a:");
+
+            dbMock.Verify(d => d.KeyDeleteAsync(It.IsAny<RedisKey[]>(), It.IsAny<CommandFlags>()), Times.Never);
+            singleDeletes.Should().BeEquivalentTo(["mq:t:a:1", "mq:t:a:2", "mq:t:a:3"]);
+        }
+
+        // ── Subcase B: Standalone/proxied server hitting CROSSSLOT falls back to per-key DEL ──
+        {
+            var dbMock = new Mock<IDatabase>();
+            dbMock.SetupGet(d => d.Database).Returns(0);
+            dbMock.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey[]>(), It.IsAny<CommandFlags>()))
+                .ThrowsAsync(new RedisServerException("CROSSSLOT Keys in request don't hash to the same slot"));
+
+            var fallbackDeletes = new ConcurrentBag<string>();
+            dbMock.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
+                .Callback<RedisKey, CommandFlags>((k, _) => fallbackDeletes.Add(k.ToString()))
+                .ReturnsAsync(true);
+
+            var proxyEp = new DnsEndPoint("redis-proxy", 6379);
+            var proxyServer = new Mock<IServer>();
+            proxyServer.SetupGet(s => s.IsConnected).Returns(true);
+            proxyServer.SetupGet(s => s.IsReplica).Returns(false);
+            proxyServer.SetupGet(s => s.ServerType).Returns(ServerType.Standalone);
+            proxyServer.Setup(s => s.Keys(0, It.IsAny<RedisValue>(), It.IsAny<int>(), It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()))
+                .Returns([new RedisKey("mq:t:a:x"), new RedisKey("mq:t:a:y")]);
+
+            var muxMock = new Mock<IConnectionMultiplexer>();
+            muxMock.Setup(m => m.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(dbMock.Object);
+            muxMock.Setup(m => m.GetEndPoints(It.IsAny<bool>())).Returns([proxyEp]);
+            muxMock.Setup(m => m.GetServer(proxyEp, It.IsAny<object>())).Returns(proxyServer.Object);
+
+            var logger = new RecordingLogger<RedisCacheService>();
+            var service = new RedisCacheService(muxMock.Object, logger);
+            await service.RemoveByPrefixAsync("mq:t:a:");
+
+            fallbackDeletes.Should().BeEquivalentTo(["mq:t:a:x", "mq:t:a:y"]);
+            logger.Warnings.Should().ContainSingle(w => w.Contains("CROSSSLOT", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task RedisCacheService_ReadWriteRemove_HandlesCorruptPayloadAndTransientRedisErrorsGracefully()
+    {
+        // ── Corrupt JSON payload -> returns default, logs warning, and evicts corrupt key ──
+        var store = new ConcurrentDictionary<string, RedisValue>(StringComparer.Ordinal)
+        {
+            ["mq:corrupt"] = "{not-valid-json"
+        };
+        var dbMock = new Mock<IDatabase>();
+        dbMock.SetupGet(d => d.Database).Returns(0);
+        dbMock.Setup(d => d.StringGetAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
+            .ReturnsAsync((RedisKey k, CommandFlags _) => store.TryGetValue(k.ToString(), out var v) ? v : RedisValue.Null);
+        dbMock.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
+            .ReturnsAsync((RedisKey k, CommandFlags flags) => store.TryRemove(k.ToString(), out _));
+
+        var muxMock = new Mock<IConnectionMultiplexer>();
+        muxMock.Setup(m => m.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(dbMock.Object);
+
+        var logger = new RecordingLogger<RedisCacheService>();
+        var service = new RedisCacheService(muxMock.Object, logger);
+
+        var corruptResult = await service.GetAsync<PagedResult<PatientSummaryDto>>("mq:corrupt");
+        corruptResult.Should().BeNull();
+        store.ContainsKey("mq:corrupt").Should().BeFalse();
+        logger.Warnings.Should().ContainSingle(w => w.Contains("mq:corrupt", StringComparison.Ordinal));
+
+        // ── Transient Redis errors on GetAsync / SetAsync / RemoveAsync degrade without throwing ──
+        var failingDb = new Mock<IDatabase>();
+        failingDb.Setup(d => d.StringGetAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
+            .ThrowsAsync(new RedisConnectionException(ConnectionFailureType.UnableToConnect, "Redis down"));
+        failingDb.Setup(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<bool>(), It.IsAny<When>(), It.IsAny<CommandFlags>()))
+            .ThrowsAsync(new RedisConnectionException(ConnectionFailureType.UnableToConnect, "Redis down"));
+        failingDb.Setup(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<When>(), It.IsAny<CommandFlags>()))
+            .ThrowsAsync(new RedisConnectionException(ConnectionFailureType.UnableToConnect, "Redis down"));
+        failingDb.Setup(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<When>()))
+            .ThrowsAsync(new RedisConnectionException(ConnectionFailureType.UnableToConnect, "Redis down"));
+        failingDb.Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
+            .ThrowsAsync(new TimeoutException("Redis timeout"));
+
+        var failingMux = new Mock<IConnectionMultiplexer>();
+        failingMux.Setup(m => m.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(failingDb.Object);
+
+        var failLogger = new RecordingLogger<RedisCacheService>();
+        var failingService = new RedisCacheService(failingMux.Object, failLogger);
+
+        (await failingService.GetAsync<string>("mq:k1")).Should().BeNull();
+        await failingService.SetAsync("mq:k1", "value", TimeSpan.FromMinutes(1));
+        await failingService.RemoveAsync("mq:k1");
+        failLogger.Warnings.Should().HaveCount(3);
+    }
+
+    [Fact]
+    public async Task VisitFinalizedEventHandler_PersistsAppointmentCompletion_AndInvalidatesStrictlyAfterSave_WithOrWithoutProcedures()
+    {
+        var currentUser = new MutableCurrentUserService(TenantA);
+        var todayUtc = DateTime.UtcNow.Date;
+
+        // ── Subcase A: Zero procedures -> SaveChangesAsync MUST still be called BEFORE cache invalidation ──
+        {
+            var events = new List<string>();
+            var appt = CreateAppointment(TenantA, SharedDoctorId, todayUtc.AddHours(9), "Consultation");
+            appt.Confirm();
+            appt.CheckIn();
+            appt.Start();
+            var visit = ClinicalVisit.Create(appt.Id, SharedDoctorId, appt.PatientId, DateTime.UtcNow);
+            visit.TenantId = TenantA;
+
+            var uow = new Mock<IUnitOfWork>();
+            uow.Setup(u => u.ClinicalVisits.GetByIdAsync(visit.Id)).ReturnsAsync(visit);
+            uow.Setup(u => u.Appointments.GetByIdAsync(appt.Id)).ReturnsAsync(appt);
+            uow.Setup(u => u.Appointments.UpdateAsync(appt))
+                .Callback(() => events.Add("UpdateAppointment"))
+                .Returns(Task.CompletedTask);
+            uow.Setup(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()))
+                .Callback(() => events.Add("SaveChanges"))
+                .ReturnsAsync(1);
+            uow.Setup(u => u.Patients.GetByIdAsync(visit.PatientId)).ReturnsAsync((Patient?)null);
+
+            var cacheMock = new Mock<ICacheService>();
+            cacheMock.Setup(c => c.AdvanceGenerationAsync(It.IsAny<string>()))
+                .Callback(() => events.Add("InvalidateCache"))
+                .ReturnsAsync("gen-2");
+
+            var handler = new VisitFinalizedEventHandler(Mock.Of<IEmailService>(), uow.Object, cacheMock.Object, currentUser);
+            await handler.Handle(
+                new DomainEventNotification<VisitFinalizedEvent>(new VisitFinalizedEvent(visit.Id, appt.PatientId, SharedDoctorId, DateTime.UtcNow)),
+                CancellationToken.None);
+
+            appt.Status.Should().Be(AppointmentStatus.Completed);
+            events.Should().Equal(["UpdateAppointment", "SaveChanges", "InvalidateCache"]);
+            uow.Verify(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        // ── Subcase B: With procedures -> appointment + invoice saved together in ONE SaveChanges BEFORE invalidation ──
+        {
+            var events = new List<string>();
+            var appt = CreateAppointment(TenantA, SharedDoctorId, todayUtc.AddHours(10), "Procedure");
+            appt.Confirm();
+            appt.CheckIn();
+            appt.Start();
+            var visit = ClinicalVisit.Create(appt.Id, SharedDoctorId, appt.PatientId, DateTime.UtcNow);
+            visit.TenantId = TenantA;
+            visit.AddProcedure(new MedicalCode(MedicalCodeSystem.CPT, "99213", "Office Visit"), "Office Visit", new Money(150m));
+
+            var uow = new Mock<IUnitOfWork>();
+            uow.Setup(u => u.ClinicalVisits.GetByIdAsync(visit.Id)).ReturnsAsync(visit);
+            uow.Setup(u => u.Appointments.GetByIdAsync(appt.Id)).ReturnsAsync(appt);
+            uow.Setup(u => u.Appointments.UpdateAsync(appt))
+                .Callback(() => events.Add("UpdateAppointment"))
+                .Returns(Task.CompletedTask);
+            uow.Setup(u => u.Invoices.AddAsync(It.IsAny<Invoice>()))
+                .Callback(() => events.Add("AddInvoice"))
+                .Returns(Task.CompletedTask);
+            uow.Setup(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()))
+                .Callback(() => events.Add("SaveChanges"))
+                .ReturnsAsync(2);
+            uow.Setup(u => u.Patients.GetByIdAsync(visit.PatientId)).ReturnsAsync((Patient?)null);
+
+            var cacheMock = new Mock<ICacheService>();
+            cacheMock.Setup(c => c.AdvanceGenerationAsync(It.IsAny<string>()))
+                .Callback(() => events.Add("InvalidateCache"))
+                .ReturnsAsync("gen-2");
+
+            var handler = new VisitFinalizedEventHandler(Mock.Of<IEmailService>(), uow.Object, cacheMock.Object, currentUser);
+            await handler.Handle(
+                new DomainEventNotification<VisitFinalizedEvent>(new VisitFinalizedEvent(visit.Id, appt.PatientId, SharedDoctorId, DateTime.UtcNow)),
+                CancellationToken.None);
+
+            appt.Status.Should().Be(AppointmentStatus.Completed);
+            events.Should().Equal(["UpdateAppointment", "AddInvoice", "SaveChanges", "InvalidateCache"]);
+            uow.Verify(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        // ── Subcase C: Already-Completed appointment -> idempotent (does not throw) ──
+        {
+            var appt = CreateAppointment(TenantA, SharedDoctorId, todayUtc.AddHours(11), "AlreadyDone");
+            appt.Confirm();
+            appt.CheckIn();
+            appt.Start();
+            appt.Complete();
+            var visit = ClinicalVisit.Create(appt.Id, SharedDoctorId, appt.PatientId, DateTime.UtcNow);
+            visit.TenantId = TenantA;
+
+            var uow = new Mock<IUnitOfWork>();
+            uow.Setup(u => u.ClinicalVisits.GetByIdAsync(visit.Id)).ReturnsAsync(visit);
+            uow.Setup(u => u.Appointments.GetByIdAsync(appt.Id)).ReturnsAsync(appt);
+            uow.Setup(u => u.Patients.GetByIdAsync(visit.PatientId)).ReturnsAsync((Patient?)null);
+
+            var cacheMock = new Mock<ICacheService>(MockBehavior.Strict);
+
+            var handler = new VisitFinalizedEventHandler(Mock.Of<IEmailService>(), uow.Object, cacheMock.Object, currentUser);
+            await handler.Handle(
+                new DomainEventNotification<VisitFinalizedEvent>(new VisitFinalizedEvent(visit.Id, appt.PatientId, SharedDoctorId, DateTime.UtcNow)),
+                CancellationToken.None);
+
+            uow.Verify(u => u.Appointments.UpdateAsync(It.IsAny<Appointment>()), Times.Never);
+            uow.Verify(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Never);
+        }
+    }
+
+    [Fact]
+    public async Task DeactivatePatientCommand_InvalidatesPatientSearchTodaysAppointmentsAndAffectedDoctorSlots_StrictlyAfterSave()
+    {
+        using var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cache = new MemoryCacheService(memoryCache);
+        var currentUser = new MutableCurrentUserService(TenantA);
+
+        var todayUtc = DateTime.UtcNow.Date;
+        var day1 = todayUtc.AddDays(1);
+        var day2 = todayUtc.AddDays(2);
+        var day3Cancelled = todayUtc.AddDays(3);
+
+        var patientA = CreatePatient(TenantA, "Nadia", "Kamel", "29001011234599");
+        var apptDoc1Day1 = CreateAppointment(TenantA, SharedDoctorId, day1.AddHours(9), "Checkup");
+        var apptDoc2Day2 = CreateAppointment(TenantA, OtherDoctorId, day2.AddHours(10), "Followup");
+        apptDoc2Day2.Confirm();
+        var apptCancelledDay3 = CreateAppointment(TenantA, SharedDoctorId, day3Cancelled.AddHours(11), "Cancelled");
+        apptCancelledDay3.Cancel("Patient cancelled earlier");
+
+        // Warm Tenant A and Tenant B caches across patient search, today's appointments, and all 3 doctor/date slots
+        await cache.SetAsync(await GetActivePatientsKeyAsync(cache, TenantA, "nadia", 1, 20), PagedResult<PatientSummaryDto>.Create([], 0, 1, 20), TimeSpan.FromMinutes(5));
+        await cache.SetAsync(await GetActivePatientsKeyAsync(cache, TenantB, "nadia", 1, 20), PagedResult<PatientSummaryDto>.Create([], 0, 1, 20), TimeSpan.FromMinutes(5));
+        await cache.SetAsync(await GetActiveTodaysKeyAsync(cache, TenantA, todayUtc, null), new List<AppointmentListItemDto>(), TimeSpan.FromMinutes(5));
+        await cache.SetAsync(await GetActiveTodaysKeyAsync(cache, TenantB, todayUtc, null), new List<AppointmentListItemDto>(), TimeSpan.FromMinutes(5));
+        await cache.SetAsync(await GetActiveAvailabilityKeyAsync(cache, TenantA, SharedDoctorId, day1), new DoctorAvailabilityDto(), TimeSpan.FromMinutes(5));
+        await cache.SetAsync(await GetActiveAvailabilityKeyAsync(cache, TenantA, OtherDoctorId, day2), new DoctorAvailabilityDto(), TimeSpan.FromMinutes(5));
+        await cache.SetAsync(await GetActiveAvailabilityKeyAsync(cache, TenantA, SharedDoctorId, day3Cancelled), new DoctorAvailabilityDto(), TimeSpan.FromMinutes(5));
+        await cache.SetAsync(await GetActiveAvailabilityKeyAsync(cache, TenantB, SharedDoctorId, day1), new DoctorAvailabilityDto(), TimeSpan.FromMinutes(5));
+        await cache.SetAsync(await GetActiveAvailabilityKeyAsync(cache, TenantB, OtherDoctorId, day2), new DoctorAvailabilityDto(), TimeSpan.FromMinutes(5));
+
+        var callOrder = new List<string>();
+        var uow = new Mock<IUnitOfWork>();
+        uow.Setup(u => u.Patients.GetByIdAsync(patientA.Id)).ReturnsAsync(patientA);
+        uow.Setup(u => u.Patients.UpdateAsync(patientA)).Returns(Task.CompletedTask);
+        uow.Setup(u => u.Patients.SoftDeleteAsync(patientA.Id)).Returns(Task.CompletedTask);
+        uow.Setup(u => u.Appointments.GetPatientHistoryAsync(patientA.Id, 1, 200))
+            .Callback(() => callOrder.Add("LoadPatientAppointments"))
+            .ReturnsAsync(new MediQueue.Domain.Common.PagedResult<Appointment>(
+                [apptDoc1Day1, apptDoc2Day2, apptCancelledDay3], 3, 1, 200));
+        uow.Setup(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()))
+            .Callback(() => callOrder.Add("SaveChanges"))
+            .ReturnsAsync(1);
+
+        var handler = new DeactivatePatientCommandHandler(uow.Object, cache, currentUser);
+        var result = await handler.Handle(new DeactivatePatientCommand(patientA.Id, "Patient transferred"), CancellationToken.None);
+
+        result.IsSuccess.Should().BeTrue();
+        callOrder.Should().Equal(["LoadPatientAppointments", "SaveChanges"]);
+
+        // Tenant A affected caches are all invalidated
+        (await cache.GetAsync<PagedResult<PatientSummaryDto>>(await GetActivePatientsKeyAsync(cache, TenantA, "nadia", 1, 20))).Should().BeNull();
+        (await cache.GetAsync<List<AppointmentListItemDto>>(await GetActiveTodaysKeyAsync(cache, TenantA, todayUtc, null))).Should().BeNull();
+        (await cache.GetAsync<DoctorAvailabilityDto>(await GetActiveAvailabilityKeyAsync(cache, TenantA, SharedDoctorId, day1))).Should().BeNull();
+        (await cache.GetAsync<DoctorAvailabilityDto>(await GetActiveAvailabilityKeyAsync(cache, TenantA, OtherDoctorId, day2))).Should().BeNull();
+
+        // Already-cancelled slot in Tenant A and ALL Tenant B caches remain preserved
+        (await cache.GetAsync<DoctorAvailabilityDto>(await GetActiveAvailabilityKeyAsync(cache, TenantA, SharedDoctorId, day3Cancelled))).Should().NotBeNull();
+        (await cache.GetAsync<PagedResult<PatientSummaryDto>>(await GetActivePatientsKeyAsync(cache, TenantB, "nadia", 1, 20))).Should().NotBeNull();
+        (await cache.GetAsync<List<AppointmentListItemDto>>(await GetActiveTodaysKeyAsync(cache, TenantB, todayUtc, null))).Should().NotBeNull();
+        (await cache.GetAsync<DoctorAvailabilityDto>(await GetActiveAvailabilityKeyAsync(cache, TenantB, SharedDoctorId, day1))).Should().NotBeNull();
+        (await cache.GetAsync<DoctorAvailabilityDto>(await GetActiveAvailabilityKeyAsync(cache, TenantB, OtherDoctorId, day2))).Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task PostCommitCacheInvalidation_WhenCacheFailsAfterDbCommit_ReturnsSuccessLogsWarningAndAttemptsRemainingKeys()
+    {
+        var currentUser = new MutableCurrentUserService(TenantA);
+        var logger = new RecordingLogger();
+
+        // ── 1. Multi-key invalidation continues to ALL remaining keys when key #1 throws ──
+        var attemptedGenKeys = new List<string>();
+        var failingCache = new Mock<ICacheService>();
+        failingCache.Setup(c => c.AdvanceGenerationAsync(It.IsAny<string>()))
+            .Callback<string>(k => attemptedGenKeys.Add(k))
+            .ThrowsAsync(new TimeoutException("Redis down after commit"));
+
+        var oldDay = new DateTime(2026, 12, 20, 10, 0, 0, DateTimeKind.Utc);
+        var newDay = new DateTime(2026, 12, 21, 10, 0, 0, DateTimeKind.Utc);
+
+        await failingCache.Object.InvalidateRescheduledAppointmentCachesAsync(TenantA, SharedDoctorId, oldDay, newDay, logger);
+
+        attemptedGenKeys.Should().HaveCount(3);
+        logger.Warnings.Should().HaveCount(3);
+
+        // ── 2. Command handlers (DeactivatePatient & BookAppointment) still succeed after DB commit ──
+        var patient = CreatePatient(TenantA, "Youssef", "Resilient", "29001011234598");
+        var uow = new Mock<IUnitOfWork>();
+        uow.Setup(u => u.Patients.GetByIdAsync(patient.Id)).ReturnsAsync(patient);
+        uow.Setup(u => u.Patients.UpdateAsync(patient)).Returns(Task.CompletedTask);
+        uow.Setup(u => u.Patients.SoftDeleteAsync(patient.Id)).Returns(Task.CompletedTask);
+        uow.Setup(u => u.SaveChangesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(1);
+
+        var deactivateRes = await new DeactivatePatientCommandHandler(uow.Object, failingCache.Object, currentUser)
+            .Handle(new DeactivatePatientCommand(patient.Id, "Left clinic"), CancellationToken.None);
+        deactivateRes.IsSuccess.Should().BeTrue();
+
+        var activePatient = CreatePatient(TenantA, "Omar", "Active", "29001011234597");
+        var futureSlot = DateTime.UtcNow.Date.AddDays(2).AddHours(10);
+        var doc = CreateDoctorWithShift(TenantA, SharedDoctorId, futureSlot.DayOfWeek, new TimeOnly(9, 0), new TimeOnly(17, 0), 30);
+        uow.Setup(u => u.Patients.GetByIdAsync(activePatient.Id)).ReturnsAsync(activePatient);
+        uow.Setup(u => u.Doctors.GetByIdAsync(SharedDoctorId)).ReturnsAsync(doc);
+        uow.Setup(u => u.Appointments.HasConflictAsync(SharedDoctorId, It.IsAny<DateTime>(), 30)).ReturnsAsync(false);
+        uow.Setup(u => u.Appointments.AddAsync(It.IsAny<Appointment>())).Returns(Task.CompletedTask);
+
+        var apptMapper = new Mock<IMapper>();
+        apptMapper.Setup(m => m.Map<AppointmentDto>(It.IsAny<Appointment>())).Returns(new AppointmentDto());
+
+        var bookHandler = new BookAppointmentCommandHandler(uow.Object, apptMapper.Object, failingCache.Object, currentUser);
+        var bookRes = await bookHandler.Handle(new BookAppointmentCommand
+        {
+            PatientId = activePatient.Id,
+            DoctorId = SharedDoctorId,
+            ClinicId = TenantA,
+            ScheduledAt = futureSlot,
+            DurationMinutes = 30,
+            Priority = AppointmentPriority.Routine,
+            VisitType = VisitType.InPerson,
+            ChiefComplaint = "Checkup"
+        }, CancellationToken.None);
+        bookRes.IsSuccess.Should().BeTrue();
+
+        // ── 3. SetIfGenerationMatchesAsync absorbs transient SetAsync failure after DB read ──
+        var setFailCache = new Mock<ICacheService>();
+        setFailCache.Setup(c => c.GetGenerationAsync(It.IsAny<string>())).ReturnsAsync("gen-1");
+        setFailCache.Setup(c => c.SetAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>()))
+            .ThrowsAsync(new TimeoutException("Redis write failed"));
+
+        var setLogger = new RecordingLogger();
+        await setFailCache.Object.SetIfGenerationMatchesAsync("mq:gen:k", "gen-1", "mq:data:k", "payload", TimeSpan.FromMinutes(1), setLogger);
+        setLogger.Warnings.Should().ContainSingle();
+
+        // ── 4. OperationCanceledException is NEVER swallowed ──
+        var cancelledCache = new Mock<ICacheService>();
+        cancelledCache.Setup(c => c.AdvanceGenerationAsync(It.IsAny<string>()))
+            .ThrowsAsync(new OperationCanceledException());
+
+        var cancelAct = () => cancelledCache.Object.InvalidatePatientSearchAsync(TenantA, logger);
+        await cancelAct.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
     // Helpers
     // ══════════════════════════════════════════════════════════════════════════
+
+    private class RecordingLogger : ILogger
+    {
+        public List<string> Warnings { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning)
+            {
+                Warnings.Add(formatter(state, exception));
+            }
+        }
+    }
+
+    private sealed class RecordingLogger<T> : RecordingLogger, ILogger<T>
+    {
+    }
 
     private sealed class InterceptableMemoryCacheService : MemoryCacheService
     {

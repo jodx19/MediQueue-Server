@@ -35,7 +35,11 @@ public class AuthServiceTests
             _unitOfWorkMock.Object,
             _configurationMock.Object,
             _passwordHasherMock.Object,
-            _tokenServiceMock.Object);
+            _tokenServiceMock.Object,
+            Mock.Of<ITenantRepository>(),
+            Mock.Of<ITenantContext>(),
+            Mock.Of<ITenantContextSetter>(),
+            TimeProvider.System);
     }
 
     private static AppUser CreateTestUser(string role = "Admin", bool isActive = true)

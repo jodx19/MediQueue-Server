@@ -166,7 +166,7 @@ public class AppointmentsController : ControllerBase
 
     /// <summary>Confirm a scheduled appointment.</summary>
     [HttpPut("{id:guid}/confirm")]
-    [Authorize(Policy = "AdminOnly")]
+    [Authorize(Policy = "AdminOrReceptionist")]
     public async Task<ActionResult<AppointmentDto>> Confirm(Guid id, CancellationToken ct)
     {
         var result = await _sender.Send(new ConfirmAppointmentCommand(id), ct);

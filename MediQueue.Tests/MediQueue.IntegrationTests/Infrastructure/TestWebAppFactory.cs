@@ -1,23 +1,47 @@
+using Hangfire;
+using Hangfire.Storage;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
-using Hangfire;
-using Hangfire.InMemory;
+using Microsoft.Extensions.Hosting;
 using MediQueue.Infrastructure.Persistence.Context;
 
 namespace MediQueue.IntegrationTests.Infrastructure;
 
 public class TestWebAppFactory : WebApplicationFactory<Program>
 {
-    // TEMPORARY diagnostics: record first-chance exceptions so CI can show why the host fails to start.
+    [ThreadStatic]
+    private static bool _loggingFirstChance;
+
+    // Preserved for CI startup diagnostics (.github/workflows/ci.yml reads /tmp/fce.txt on failure).
     static TestWebAppFactory()
     {
-        AppDomain.CurrentDomain.FirstChanceException += (s, e) =>
+        AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
         {
-            try { System.IO.File.AppendAllText("/tmp/fce.txt", e.Exception.GetType().FullName + ": " + e.Exception.Message + "\n"); } catch { }
+            if (_loggingFirstChance)
+                return;
+
+            try
+            {
+                _loggingFirstChance = true;
+                var dir = System.IO.Path.GetDirectoryName("/tmp/fce.txt");
+                if (!string.IsNullOrEmpty(dir) && System.IO.Directory.Exists(dir))
+                {
+                    System.IO.File.AppendAllText(
+                        "/tmp/fce.txt",
+                        e.Exception.GetType().FullName + ": " + e.Exception.Message + "\n");
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _loggingFirstChance = false;
+            }
         };
     }
 
@@ -38,22 +62,22 @@ public class TestWebAppFactory : WebApplicationFactory<Program>
             if (descriptor != null)
                 services.Remove(descriptor);
 
-            // Hangfire would otherwise connect to the configured SQL Server / PostgreSQL at startup.
-            // The app's AddHangfire callback (SQL Server / PostgreSQL storage) runs when IGlobalConfiguration
-            // is resolved, so replace it, the storage, and the background job server host.
+            // Prevent Hangfire from connecting to SQL Server / PostgreSQL or starting a background
+            // server during integration tests (uses Hangfire.Core abstractions with no new packages).
             services.RemoveAll<JobStorage>();
             services.RemoveAll<IGlobalConfiguration>();
             foreach (var h in services.Where(d =>
-                         d.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService)
+                         d.ServiceType == typeof(IHostedService)
                          && (d.ImplementationType?.Name.Contains("BackgroundJobServer") ?? false)).ToList())
                 services.Remove(h);
-            var jobStorage = new InMemoryStorage();
-            services.AddSingleton<JobStorage>(jobStorage);
-            services.AddSingleton<IGlobalConfiguration>(_ => GlobalConfiguration.Configuration);
-            GlobalConfiguration.Configuration.UseStorage(jobStorage);
 
-            // EF Core 9 keeps the app's provider (SQL Server) in per-context option configurations.
-            // Remove them too, otherwise two database providers end up registered.
+            var testStorage = new IsolatedTestJobStorage();
+            services.AddSingleton<JobStorage>(testStorage);
+            services.AddSingleton<IGlobalConfiguration>(_ => GlobalConfiguration.Configuration);
+            GlobalConfiguration.Configuration.UseStorage(testStorage);
+
+            // EF Core 9 keeps the app's provider (SQL Server / PostgreSQL) in per-context option
+            // configurations. Remove them too so only the InMemory provider is registered.
             foreach (var d in services.Where(d =>
                          d.ServiceType.IsGenericType
                          && d.ServiceType.Name.StartsWith("IDbContextOptionsConfiguration")
@@ -111,5 +135,11 @@ public class TestWebAppFactory : WebApplicationFactory<Program>
                 new Microsoft.IdentityModel.Tokens.SymmetricSecurityKey(key),
                 Microsoft.IdentityModel.Tokens.SecurityAlgorithms.HmacSha256Signature));
         return tokenHandler.WriteToken(token);
+    }
+
+    private sealed class IsolatedTestJobStorage : JobStorage
+    {
+        public override IMonitoringApi GetMonitoringApi() => throw new NotSupportedException("Hangfire storage is disabled in integration tests.");
+        public override IStorageConnection GetConnection() => throw new NotSupportedException("Hangfire storage is disabled in integration tests.");
     }
 }

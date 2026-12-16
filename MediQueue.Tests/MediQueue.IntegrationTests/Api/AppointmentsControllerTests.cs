@@ -43,13 +43,14 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
     }
 
     [Fact]
-    public async Task CreateAppointment_AsAdmin_Returns400_WhenInvalid()
+    public async Task CreateAppointment_AsAdmin_Returns422_WhenInvalid()
     {
         var client = _factory.CreateAuthenticatedClient("Admin");
         var payload = new { }; // Missing required fields
 
         var response = await client.PostAsJsonAsync("/api/appointments", payload);
 
+        // FluentValidation ValidationException maps to 422 UnprocessableEntity globally.
         response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
     }
 
@@ -67,21 +68,35 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
     {
         var client = _factory.CreateAuthenticatedClient("Receptionist");
         var unknownId = Guid.NewGuid();
-        // Route id and body id must match, otherwise the controller returns "ID mismatch" before the handler runs.
-        var payload = new { AppointmentId = unknownId, Reason = "Patient cancelled the visit" };
+        // Route id and body AppointmentId must match to reach CancelAppointmentCommandHandler.
+        var payload = new { AppointmentId = unknownId, Reason = "Patient cancelled the appointment" };
 
-        var response = await client.PostAsJsonAsync($"/api/appointments/{unknownId}/cancel", payload);
+        var response = await client.PostAsJsonAsync(
+            $"/api/appointments/{unknownId}/cancel", payload);
 
-        // The handler returns Result.Failure("... was not found."), which the controller maps to 422.
         response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
         (await response.Content.ReadAsStringAsync()).Should().Contain("was not found");
     }
 
     [Fact]
-    public async Task ConfirmAppointment_AsAdmin_Returns422_WhenAppointmentNotFound()
+    public async Task CancelAppointment_AsReceptionist_Returns400_WhenRouteAndBodyIdMismatch()
     {
-        // The confirm route is PUT and AdminOnly in the current API.
-        var client = _factory.CreateAuthenticatedClient("Admin");
+        var client = _factory.CreateAuthenticatedClient("Receptionist");
+        var payload = new { AppointmentId = Guid.NewGuid(), Reason = "Patient cancelled the appointment" };
+
+        var response = await client.PostAsJsonAsync($"/api/appointments/{Guid.NewGuid()}/cancel", payload);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("ID mismatch");
+    }
+
+    [Theory]
+    [InlineData("Admin")]
+    [InlineData("Receptionist")]
+    public async Task ConfirmAppointment_WithAllowedRole_Returns422_WhenAppointmentNotFound(string role)
+    {
+        // Confirm uses PUT and AdminOrReceptionist per agreed release authorization rules.
+        var client = _factory.CreateAuthenticatedClient(role);
         var response = await client.PutAsync(
             $"/api/appointments/{Guid.NewGuid()}/confirm", null);
 
@@ -90,14 +105,32 @@ public class AppointmentsControllerTests : IClassFixture<TestWebAppFactory>
     }
 
     [Theory]
-    [InlineData("Receptionist")]
     [InlineData("Doctor")]
     [InlineData("Patient")]
-    public async Task ConfirmAppointment_WithRoleOutsideAdminOnlyPolicy_Returns403(string role)
+    public async Task ConfirmAppointment_WithDeniedRole_Returns403(string role)
     {
-        // The AdminOnly policy requires the Admin role, so every other role must be forbidden.
         var client = _factory.CreateAuthenticatedClient(role);
-        var response = await client.PutAsync($"/api/appointments/{Guid.NewGuid()}/confirm", null);
+        var response = await client.PutAsync(
+            $"/api/appointments/{Guid.NewGuid()}/confirm", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task ConfirmAppointment_Unauthenticated_Returns401()
+    {
+        var client = _factory.CreateClient();
+        var response = await client.PutAsync(
+            $"/api/appointments/{Guid.NewGuid()}/confirm", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Fact]
+    public async Task Receptionist_RemainsForbidden_OnUnrelatedAdminOnlyEndpoint()
+    {
+        var client = _factory.CreateAuthenticatedClient("Receptionist");
+        var response = await client.GetAsync("/api/audit-logs");
 
         response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
     }

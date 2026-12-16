@@ -22,3 +22,12 @@ public record AuthResponseDto(
     DateTime ExpiryTime, 
     string Username, 
     string Role);
+
+public record CurrentUserDto(
+    Guid? UserId,
+    string? Username,
+    string? Email,
+    string? Role,
+    Guid TenantId,
+    Guid? DoctorId,
+    Guid? PatientId);

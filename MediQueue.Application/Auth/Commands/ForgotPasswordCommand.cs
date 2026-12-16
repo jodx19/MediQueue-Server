@@ -29,19 +29,46 @@ public class ForgotPasswordCommandHandler : IRequestHandler<ForgotPasswordComman
 {
     private readonly IUnitOfWork _unitOfWork;
     private readonly IEmailService _emailService;
+    private readonly ITenantRepository _tenantRepository;
+    private readonly ITenantContext _tenantContext;
+    private readonly ITenantContextSetter _tenantContextSetter;
+    private readonly TimeProvider _timeProvider;
 
-    public ForgotPasswordCommandHandler(IUnitOfWork unitOfWork, IEmailService emailService)
+    public ForgotPasswordCommandHandler(
+        IUnitOfWork unitOfWork,
+        IEmailService emailService,
+        ITenantRepository tenantRepository,
+        ITenantContext tenantContext,
+        ITenantContextSetter tenantContextSetter,
+        TimeProvider timeProvider)
     {
         _unitOfWork = unitOfWork;
         _emailService = emailService;
+        _tenantRepository = tenantRepository;
+        _tenantContext = tenantContext;
+        _tenantContextSetter = tenantContextSetter;
+        _timeProvider = timeProvider;
     }
 
     public async Task<Result> Handle(ForgotPasswordCommand request, CancellationToken cancellationToken)
     {
         var user = await _unitOfWork.Users.GetByEmailAsync(request.Email);
-        if (user == null)
+        if (user == null || !user.IsActive)
         {
-            // Silently return success to prevent email enumeration
+            // Silently return success to prevent email/account enumeration
+            return Result.Success();
+        }
+
+        var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
+        if (!await AuthTenantLifecycleValidator.IsTenantAllowedForUserAsync(
+                user,
+                _tenantRepository,
+                _tenantContext,
+                _tenantContextSetter,
+                utcNow,
+                cancellationToken))
+        {
+            // Silently succeed without issuing a reset PIN or revealing tenant state.
             return Result.Success();
         }
 

@@ -12,25 +12,24 @@ public record ActivateTenantCommand(Guid TenantId) : IRequest<Result>;
 public class ActivateTenantCommandHandler : IRequestHandler<ActivateTenantCommand, Result>
 {
     private readonly ITenantRepository _tenantRepo;
-    private readonly IUnitOfWork _unitOfWork;
+    private readonly TimeProvider _timeProvider;
 
-    public ActivateTenantCommandHandler(ITenantRepository tenantRepo, IUnitOfWork unitOfWork)
+    public ActivateTenantCommandHandler(ITenantRepository tenantRepo, TimeProvider timeProvider)
     {
         _tenantRepo = tenantRepo;
-        _unitOfWork = unitOfWork;
+        _timeProvider = timeProvider;
     }
 
     public async Task<Result> Handle(ActivateTenantCommand request, CancellationToken cancellationToken)
     {
-        var tenant = await _tenantRepo.GetByIdAsync(request.TenantId, cancellationToken);
+        var updated = await _tenantRepo.SetActiveStatusAsync(
+            request.TenantId,
+            isActive: true,
+            _timeProvider.GetUtcNow().UtcDateTime,
+            cancellationToken);
 
-        if (tenant == null)
-            return Result.Failure("Tenant not found.");
-
-        tenant.Activate();
-        await _tenantRepo.UpdateAsync(tenant, cancellationToken);
-        await _unitOfWork.SaveChangesAsync(cancellationToken);
-
-        return Result.Success();
+        return updated
+            ? Result.Success()
+            : Result.Failure("Tenant not found.");
     }
 }

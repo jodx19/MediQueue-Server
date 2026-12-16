@@ -245,6 +245,19 @@ try
         if (!string.IsNullOrEmpty(azureConnStr))
             Console.WriteLine("   ✅ Azure Storage Configuration validated");
 
+        // Validate Hangfire Dashboard Credentials — FAIL FAST (never fall back to default credentials in Production)
+        var prodHangfireUser = config["Hangfire:DashboardUsername"];
+        var prodHangfirePass = config["Hangfire:DashboardPassword"];
+        if (string.IsNullOrWhiteSpace(prodHangfireUser) || prodHangfireUser.Contains("REPLACE_WITH") || prodHangfireUser.StartsWith("<")
+            || string.IsNullOrWhiteSpace(prodHangfirePass) || prodHangfirePass.Contains("REPLACE_WITH") || prodHangfirePass.StartsWith("<"))
+        {
+            throw new InvalidOperationException(
+                "❌ FATAL: Hangfire:DashboardUsername and Hangfire:DashboardPassword must both be explicitly configured in Production. " +
+                "Set the Hangfire__DashboardUsername and Hangfire__DashboardPassword environment variables and restart. " +
+                "The app will NOT start with blank or placeholder Hangfire Dashboard credentials.");
+        }
+        Console.WriteLine("   ✅ Hangfire Dashboard Credentials validated");
+
         // Validate SeedingSettings
         var seedingEnabled = config.GetValue<bool>("SeedingSettings:EnableSeeding");
         if (seedingEnabled)
@@ -357,12 +370,19 @@ try
     app.UseMiddleware<TenantResolutionMiddleware>();
     app.UseRateLimiter();
     app.UseAuthentication();
+    app.UseMiddleware<TenantAccessMiddleware>();
     app.UseAuthorization();
 
     // ── Hangfire Dashboard & Recurring Jobs ──────────────────────────────────
     // Dashboard is protected by Basic Auth in Production (open in Development)
-    var hangfireUser = builder.Configuration["Hangfire:DashboardUsername"] ?? "admin";
-    var hangfirePass = builder.Configuration["Hangfire:DashboardPassword"] ?? "admin123!";
+    var isDevOrTest = env.IsDevelopment() || env.IsEnvironment("Testing");
+    var hangfireUser = config["Hangfire:DashboardUsername"];
+    var hangfirePass = config["Hangfire:DashboardPassword"];
+
+    if (string.IsNullOrWhiteSpace(hangfireUser))
+        hangfireUser = isDevOrTest ? "admin" : string.Empty;
+    if (string.IsNullOrWhiteSpace(hangfirePass))
+        hangfirePass = isDevOrTest ? "admin123!" : string.Empty;
 
     app.UseHangfireDashboard("/hangfire", new DashboardOptions
     {

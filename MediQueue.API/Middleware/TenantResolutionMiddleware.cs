@@ -1,258 +1,345 @@
 using System;
 using System.Linq;
+using System.Net;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using MediQueue.Application.Interfaces;
-using MediQueue.Domain.Entities;
 using MediQueue.Domain.Interfaces;
 
 namespace MediQueue.API.Middleware;
 
 /// <summary>
-/// Resolves tenant from subdomain on every request.
-/// Must run BEFORE UseAuthentication() in the pipeline.
+/// Pre-authentication host-based tenant resolution middleware.
+/// Must run BEFORE <c>UseAuthentication()</c> in the HTTP pipeline.
 ///
-/// Flow:
-///   Host: clinic1.mediqueue.com → subdomain = "clinic1"
-///   Host: localhost:5000        → dev mode (resolves first active tenant)
-///   Host: 127.0.0.1:5000        → dev mode
-///
-/// Security note:
-///   The cached <see cref="TenantCacheEntry"/> is re-validated against
-///   <see cref="TenantCacheEntry.CanAccess"/> on EVERY cache hit. A tenant that
-///   has been suspended or whose trial/subscription has expired will be blocked
-///   even while the cache entry is still warm — no need to wait for TTL.
+/// Trust boundaries:
+/// - Trusted custom subdomains (e.g., <c>clinic1.mediqueue.com</c>) resolve the clinic
+///   strictly from the Host header; <c>X-Subdomain</c> is unconditionally ignored.
+/// - Shared-hosting domains (<c>*.runasp.net</c>, <c>*.databaseasp.net</c>) are NEVER
+///   treated as dev mode, never parse the app hostname as a clinic slug, never trust
+///   <c>X-Subdomain</c>, and leave <see cref="ITenantContext"/> unresolved so
+///   post-authentication <see cref="TenantAccessMiddleware"/> resolves strictly from
+///   the validated JWT while anonymous clinic-scoped routes fail closed.
+/// - Loopback dev fallback (<c>localhost</c>, <c>127.0.0.1</c>, <c>::1</c>) is gated
+///   strictly to <c>Development</c> and <c>Testing</c> environments and resolves only
+///   the explicit <c>"dev"</c> subdomain (never falling back to an arbitrary active tenant).
 /// </summary>
 public class TenantResolutionMiddleware
 {
-    private readonly RequestDelegate _next;
-    private readonly ILogger<TenantResolutionMiddleware> _logger;
+    private static readonly Regex SubdomainSlugRegex = new(
+        @"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    // Paths that don't need tenant resolution
-    private static readonly string[] _excludedPaths =
+    private static readonly string[] ReservedHostLabels =
     [
-        "/health",
-        "/swagger",
-        "/hubs"
+        "www",
+        "api",
+        "app",
+        "admin",
+        "mail",
+        "ftp"
     ];
 
-    // Cache TTL for tenant resolution entries.
-    public static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan DevCacheTtl = TimeSpan.FromMinutes(10);
+    private readonly RequestDelegate _next;
+    private readonly ILogger<TenantResolutionMiddleware> _logger;
+    private readonly IHostEnvironment _environment;
 
     public TenantResolutionMiddleware(
         RequestDelegate next,
-        ILogger<TenantResolutionMiddleware> logger)
+        ILogger<TenantResolutionMiddleware> logger,
+        IHostEnvironment environment)
     {
         _next = next;
         _logger = logger;
+        _environment = environment;
     }
 
     public async Task InvokeAsync(
         HttpContext context,
-        ITenantContext tenantContext,
+        ITenantContextSetter tenantContextSetter,
         ITenantRepository tenantRepository,
-        ICacheService cacheService)
+        TimeProvider timeProvider)
     {
-        // Skip excluded paths
-        var path = context.Request.Path.Value ?? string.Empty;
-        if (_excludedPaths.Any(p =>
-            path.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+        // Always begin the request scope in a clean Unresolved state.
+        tenantContextSetter.Clear();
+
+        if (TenantRoutePolicy.IsSystemExcluded(context.Request.Path)
+            || TenantRoutePolicy.IsPublicTenantOnboarding(context.Request)
+            || TenantRoutePolicy.IsSuperAdminPlatformEndpoint(context.Request))
         {
             await _next(context);
             return;
         }
 
-        var host = context.Request.Host.Host.ToLowerInvariant();
-        var tenantCtx = (MediQueue.API.Services.TenantContext)tenantContext;
+        var host = (context.Request.Host.Host ?? string.Empty)
+            .Trim()
+            .TrimEnd('.')
+            .ToLowerInvariant();
 
-        // Dev mode: localhost, IP, or shared-hosting test domains (runasp.net, databaseasp.net)
-        if (host is "localhost" or "127.0.0.1" or "::1" ||
-            host.StartsWith("192.168.") ||
-            host.StartsWith("10.") ||
-            host.EndsWith(".runasp.net") ||
-            host.EndsWith(".databaseasp.net"))
+        if (string.IsNullOrEmpty(host))
         {
-            var devOk = await TryResolveDevTenantAsync(
-                tenantRepository, cacheService, tenantCtx, context);
-
-            if (devOk)
-            {
-                tenantCtx.Subdomain = "dev";
-                await _next(context);
-            }
+            await TenantErrorResponses.WriteInvalidHostAsync(context);
             return;
         }
 
-        // Extract subdomain: clinic1.mediqueue.com → "clinic1"
-        var subdomain = ExtractSubdomain(host);
-        if (string.IsNullOrEmpty(subdomain))
-        {
-            context.Response.StatusCode = 400;
-            await context.Response.WriteAsJsonAsync(new
-            {
-                isSuccess = false,
-                data = (object?)null,
-                message = "Invalid tenant domain.",
-                errors = new[] { "Could not resolve tenant from host." }
-            });
-            return;
-        }
-
-        // Cache key: tenant:{subdomain}
-        var cacheKey = $"tenant:{subdomain}";
-
+        bool shouldContinue;
         try
         {
-            // Try cache first. The cached entry is a snapshot of the tenant's
-            // access-relevant fields; we re-validate access on every hit.
-            var cached = await cacheService
-                .GetAsync<TenantCacheEntry?>(cacheKey);
-
-            if (cached is not null)
-            {
-                // Stale-cache guard: a previously-active tenant may have been
-                // suspended or its subscription expired since this entry was
-                // cached. Block the request before trusting the cached TenantId.
-                if (!cached.CanAccess())
-                {
-                    await WriteTenantSuspendedAsync(context);
-                    return;
-                }
-
-                tenantCtx.TenantId = cached.TenantId;
-                tenantCtx.Subdomain = subdomain;
-                await _next(context);
-                return;
-            }
-
-            // Cache miss → lookup from DB with full checks
-            var tenant = await tenantRepository
-                .GetBySubdomainAsync(subdomain);
-
-            if (tenant == null || !tenant.IsActive)
-            {
-                context.Response.StatusCode = 404;
-                await context.Response.WriteAsJsonAsync(new
-                {
-                    isSuccess = false,
-                    data = (object?)null,
-                    message = "Clinic not found or inactive.",
-                    errors = new[] { $"No clinic found for: {subdomain}" }
-                });
-                return;
-            }
-
-            if (!tenant.CanAccess())
-            {
-                context.Response.StatusCode = 402;
-                await context.Response.WriteAsJsonAsync(new
-                {
-                    isSuccess = false,
-                    data = (object?)null,
-                    message = "Subscription required.",
-                    errors = new[] { "Trial expired. Please subscribe." }
-                });
-                return;
-            }
-
-            // Cache the FULL snapshot (not just TenantId) so subsequent cache
-            // hits can re-validate IsActive / subscription without a DB hit.
-            var entry = new TenantCacheEntry
-            {
-                TenantId           = tenant.Id,
-                TenantSlug         = tenant.Subdomain,
-                IsActive           = tenant.IsActive,
-                SubscriptionEndsAt = tenant.SubscriptionEndsAt,
-                TrialEndsAt        = tenant.TrialEndsAt
-            };
-            await cacheService.SetAsync(cacheKey, entry, CacheTtl);
-
-            tenantCtx.TenantId = tenant.Id;
-            tenantCtx.Subdomain = subdomain;
-            await _next(context);
+            shouldContinue = await TryResolveRequestTenantAsync(
+                context,
+                host,
+                tenantContextSetter,
+                tenantRepository,
+                timeProvider);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Tenant resolution failed for host {Host}", host);
-            context.Response.StatusCode = 500;
-            await context.Response.WriteAsJsonAsync(new
-            {
-                isSuccess = false,
-                data = (object?)null,
-                message = "Tenant resolution failed.",
-                errors = new[] { "Internal server error during tenant resolution." }
-            });
-            // do NOT call _next(context)
+            _logger.LogError(ex, "Tenant resolution failed unexpectedly.");
+            tenantContextSetter.Clear();
+            await TenantErrorResponses.WriteResolutionErrorAsync(context);
+            return;
+        }
+
+        // Execute downstream pipeline strictly OUTSIDE the tenant-resolution try/catch
+        // so downstream ValidationException / DomainException unwind to GlobalExceptionMiddleware.
+        if (shouldContinue)
+        {
+            await _next(context);
         }
     }
 
-    private static async Task<bool> TryResolveDevTenantAsync(
-        ITenantRepository repo,
-        ICacheService cache,
-        Services.TenantContext tenantCtx,
-        HttpContext context)
+    private async Task<bool> TryResolveRequestTenantAsync(
+        HttpContext context,
+        string host,
+        ITenantContextSetter tenantContextSetter,
+        ITenantRepository tenantRepository,
+        TimeProvider timeProvider)
     {
-        const string cacheKey = "tenant:dev-default";
-
-        var cached = await cache.GetAsync<TenantCacheEntry?>(cacheKey);
-        if (cached is not null)
+        // 1. Shared-hosting domains (.runasp.net, .databaseasp.net):
+        //    Single-app hostname carries no clinic subdomain. Never trust X-Subdomain
+        //    and never fall back to an arbitrary tenant.
+        if (IsSharedHostingDomain(host))
         {
-            // Same stale-cache guard as the production path: a dev tenant can
-            // also be suspended, so re-validate before trusting the cache.
-            if (!cached.CanAccess())
+            if (TenantRoutePolicy.IsAnonymousClinicScopedEndpoint(context.Request))
             {
-                await WriteTenantSuspendedAsync(context);
+                await TenantErrorResponses.WriteInvalidHostAsync(context);
                 return false;
             }
 
-            tenantCtx.TenantId = cached.TenantId;
             return true;
         }
 
-        // Get first active tenant as dev default
-        var tenants = await repo.GetAllAsync();
-        var devTenant = tenants.FirstOrDefault(t => t.IsActive && t.CanAccess());
-
-        if (devTenant == null)
+        // 2. Loopback hosts (localhost, 127.0.0.1, ::1):
+        //    Permitted ONLY in Development or Testing environments.
+        if (IsLoopbackHost(host))
         {
-            tenantCtx.TenantId = Guid.Empty;
-            return true; // proceed; downstream code treats Empty as "dev, no tenant"
+            var isLocalDevOrTest = _environment.IsDevelopment()
+                                   || _environment.IsEnvironment("Testing");
+            if (!isLocalDevOrTest)
+            {
+                // Production/Staging: spoofed Host: localhost is rejected fail-closed.
+                await TenantErrorResponses.WriteInvalidHostAsync(context);
+                return false;
+            }
+
+            // Dev/Testing loopback-only X-Subdomain support (never honored on real hosts).
+            var headerSubdomain = context.Request.Headers["X-Subdomain"]
+                .FirstOrDefault()?
+                .Trim()
+                .ToLowerInvariant();
+
+            if (!string.IsNullOrEmpty(headerSubdomain))
+            {
+                if (!IsValidSubdomainSlug(headerSubdomain))
+                {
+                    await TenantErrorResponses.WriteInvalidHostAsync(context);
+                    return false;
+                }
+
+                return await ResolveExplicitSubdomainAsync(
+                    context,
+                    headerSubdomain,
+                    tenantContextSetter,
+                    tenantRepository,
+                    timeProvider);
+            }
+
+            // Bare loopback without X-Subdomain: allow pre-auth credential/logout routes
+            // to discover tenant membership authoritatively from DB without constraining to "dev".
+            if (TenantRoutePolicy.IsPreAuthCredentialEndpoint(context.Request)
+                || TenantRoutePolicy.IsLogoutEndpoint(context.Request))
+            {
+                return true;
+            }
+
+            return await ResolveImplicitDevLoopbackAsync(
+                context,
+                tenantContextSetter,
+                tenantRepository,
+                timeProvider);
         }
 
-        var entry = new TenantCacheEntry
+        // 3. Reject non-loopback raw IPv4/IPv6 literals (never split octets as subdomains).
+        if (IPAddress.TryParse(host, out _))
         {
-            TenantId           = devTenant.Id,
-            TenantSlug         = devTenant.Subdomain,
-            IsActive           = devTenant.IsActive,
-            SubscriptionEndsAt = devTenant.SubscriptionEndsAt,
-            TrialEndsAt        = devTenant.TrialEndsAt
-        };
-        await cache.SetAsync(cacheKey, entry, DevCacheTtl);
+            await TenantErrorResponses.WriteInvalidHostAsync(context);
+            return false;
+        }
 
-        tenantCtx.TenantId = devTenant.Id;
+        // 4. Custom multi-tenant domain parsing (X-Subdomain is unconditionally ignored).
+        var parts = host.Split('.');
+
+        // Bare 2-label root domain (e.g., mediqueue.com): only pre-auth credential/logout allowed.
+        if (parts.Length == 2)
+        {
+            if (TenantRoutePolicy.IsPreAuthCredentialEndpoint(context.Request)
+                || TenantRoutePolicy.IsLogoutEndpoint(context.Request))
+            {
+                return true;
+            }
+
+            await TenantErrorResponses.WriteInvalidHostAsync(context);
+            return false;
+        }
+
+        if (parts.Length != 3)
+        {
+            await TenantErrorResponses.WriteInvalidHostAsync(context);
+            return false;
+        }
+
+        var candidate = parts[0];
+        if (ReservedHostLabels.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+        {
+            if ((candidate.Equals("www", StringComparison.OrdinalIgnoreCase)
+                 || candidate.Equals("api", StringComparison.OrdinalIgnoreCase))
+                && (TenantRoutePolicy.IsPreAuthCredentialEndpoint(context.Request)
+                    || TenantRoutePolicy.IsLogoutEndpoint(context.Request)))
+            {
+                return true;
+            }
+
+            await TenantErrorResponses.WriteInvalidHostAsync(context);
+            return false;
+        }
+
+        if (!IsValidSubdomainSlug(candidate))
+        {
+            await TenantErrorResponses.WriteInvalidHostAsync(context);
+            return false;
+        }
+
+        return await ResolveExplicitSubdomainAsync(
+            context,
+            candidate,
+            tenantContextSetter,
+            tenantRepository,
+            timeProvider);
+    }
+
+    private async Task<bool> ResolveExplicitSubdomainAsync(
+        HttpContext context,
+        string subdomain,
+        ITenantContextSetter tenantContextSetter,
+        ITenantRepository tenantRepository,
+        TimeProvider timeProvider)
+    {
+        var tenant = await tenantRepository.GetBySubdomainAsync(
+            subdomain,
+            context.RequestAborted);
+
+        if (tenant is null || tenant.IsDeleted)
+        {
+            await TenantErrorResponses.WriteClinicNotFoundAsync(context);
+            return false;
+        }
+
+        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        if (!tenant.CanAccess(utcNow))
+        {
+            // Allow POST /api/auth/logout to proceed to authentication + TenantAccessMiddleware
+            // so a suspended clinic user on their own subdomain can still revoke their refresh token,
+            // while cross-subdomain mismatches are still rejected with 403.
+            if (TenantRoutePolicy.IsLogoutEndpoint(context.Request))
+            {
+                tenantContextSetter.SetVerifiedTenant(
+                    tenant,
+                    TenantResolutionSource.ExplicitHost);
+                return true;
+            }
+
+            await TenantErrorResponses.WriteTenantAccessRestrictedAsync(context);
+            return false;
+        }
+
+        tenantContextSetter.SetVerifiedTenant(
+            tenant,
+            TenantResolutionSource.ExplicitHost);
         return true;
     }
 
-    private static async Task WriteTenantSuspendedAsync(HttpContext context)
+    private async Task<bool> ResolveImplicitDevLoopbackAsync(
+        HttpContext context,
+        ITenantContextSetter tenantContextSetter,
+        ITenantRepository tenantRepository,
+        TimeProvider timeProvider)
     {
-        context.Response.StatusCode = 403;
-        await context.Response.WriteAsJsonAsync(new
+        // Strictly resolve only the explicit "dev" tenant — NEVER fall back to
+        // GetAllAsync().FirstOrDefault(...) or any other clinic in the database.
+        var devTenant = await tenantRepository.GetBySubdomainAsync(
+            "dev",
+            context.RequestAborted);
+
+        if (devTenant is null || devTenant.IsDeleted)
         {
-            isSuccess = false,
-            data = (object?)null,
-            error = "TenantSuspended",
-            message = "This clinic account is suspended or subscription has expired.",
-            errors = new[] { "Tenant is no longer accessible." }
-        });
+            // No "dev" tenant exists: stay Unresolved (Guid.Empty), never pick another tenant.
+            return true;
+        }
+
+        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        if (!devTenant.CanAccess(utcNow))
+        {
+            // Anonymous requests on bare loopback when "dev" is suspended fail closed with 402.
+            if (TenantRoutePolicy.IsAnonymousClinicScopedEndpoint(context.Request)
+                || string.IsNullOrWhiteSpace(context.Request.Headers.Authorization))
+            {
+                await TenantErrorResponses.WriteTenantAccessRestrictedAsync(context);
+                return false;
+            }
+
+            // An Authorization header is present: record ImplicitDevDefault so claimless dev/test
+            // tokens are still rejected with 402 in TenantAccessMiddleware, while valid tokens
+            // carrying another active clinic's TenantId are evaluated against their own tenant.
+            tenantContextSetter.SetVerifiedTenant(
+                devTenant,
+                TenantResolutionSource.ImplicitDevDefault);
+            return true;
+        }
+
+        tenantContextSetter.SetVerifiedTenant(
+            devTenant,
+            TenantResolutionSource.ImplicitDevDefault);
+        return true;
     }
 
-    private static string ExtractSubdomain(string host)
-    {
-        // clinic1.mediqueue.com → clinic1
-        // mediqueue.com → empty (root domain, no tenant)
-        var parts = host.Split('.');
-        return parts.Length >= 3 ? parts[0] : string.Empty;
-    }
+    private static bool IsSharedHostingDomain(string host)
+        => host.Equals("runasp.net", StringComparison.Ordinal)
+           || host.EndsWith(".runasp.net", StringComparison.Ordinal)
+           || host.Equals("databaseasp.net", StringComparison.Ordinal)
+           || host.EndsWith(".databaseasp.net", StringComparison.Ordinal);
+
+    private static bool IsLoopbackHost(string host)
+        => host is "localhost" or "127.0.0.1" or "::1";
+
+    private static bool IsValidSubdomainSlug(string value)
+        => !string.IsNullOrWhiteSpace(value)
+           && value.Length <= 50
+           && SubdomainSlugRegex.IsMatch(value);
 }
