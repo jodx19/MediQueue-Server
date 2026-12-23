@@ -106,6 +106,7 @@ public class AppointmentsController : ControllerBase
 
     /// <summary>Get today's appointments (cached 1 min).</summary>
     [HttpGet("today")]
+    [Authorize(Policy = "StaffOnly")]
     [ProducesResponseType(typeof(List<AppointmentListItemDto>), StatusCodes.Status200OK)]
     public async Task<ActionResult<List<AppointmentListItemDto>>> GetToday([FromQuery] Guid? doctorId, CancellationToken ct)
     {
@@ -115,6 +116,7 @@ public class AppointmentsController : ControllerBase
 
     /// <summary>Get upcoming appointments.</summary>
     [HttpGet("upcoming")]
+    [Authorize(Policy = "StaffOnly")]
     [ProducesResponseType(typeof(List<AppointmentListItemDto>), StatusCodes.Status200OK)]
     public async Task<ActionResult<List<AppointmentListItemDto>>> GetUpcoming(
         [FromQuery] int days = 7,
@@ -127,6 +129,7 @@ public class AppointmentsController : ControllerBase
 
     /// <summary>Appointments in a date range (calendar / schedule).</summary>
     [HttpGet("schedule")]
+    [Authorize(Policy = "StaffOnly")]
     [ProducesResponseType(typeof(List<AppointmentScheduleItemDto>), StatusCodes.Status200OK)]
     public async Task<ActionResult<List<AppointmentScheduleItemDto>>> GetSchedule(
         [FromQuery] DateTime from,
@@ -141,6 +144,7 @@ public class AppointmentsController : ControllerBase
 
     /// <summary>Get a doctor's schedule for a date.</summary>
     [HttpGet("doctor/{doctorId:guid}/schedule")]
+    [Authorize(Policy = "StaffOnly")]
     [ProducesResponseType(typeof(List<AppointmentScheduleItemDto>), StatusCodes.Status200OK)]
     public async Task<ActionResult<List<AppointmentScheduleItemDto>>> GetDoctorSchedule(Guid doctorId, [FromQuery] DateTime date, CancellationToken ct)
     {

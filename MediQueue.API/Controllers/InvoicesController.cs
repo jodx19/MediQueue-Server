@@ -165,8 +165,13 @@ public class InvoicesController : ControllerBase
     }
 
     /// <summary>Record a payment against an invoice. Raises InvoicePaidEvent when fully paid.</summary>
+    /// <remarks>
+    /// Staff-only: patients must pay through the payment gateway
+    /// (<c>create-payment-session</c> + verified webhook), otherwise they could
+    /// mark their own invoice as paid without any money changing hands.
+    /// </remarks>
     [HttpPost("{id:guid}/payments")]
-    [Authorize(Policy = "PatientOrStaff")]
+    [Authorize(Policy = "AdminOrReceptionist")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
     public async Task<IActionResult> RecordPayment(
@@ -175,14 +180,6 @@ public class InvoicesController : ControllerBase
         CancellationToken ct)
     {
         if (id != command.InvoiceId) return BadRequest("Route ID must match command InvoiceId.");
-
-        if (User.IsInRole("Patient"))
-        {
-            var patientClaim = User.FindFirst("PatientId")?.Value ?? User.FindFirst("patientId")?.Value;
-            var invoiceResult = await _sender.Send(new GetInvoiceByIdQuery(id), ct);
-            if (!invoiceResult.IsSuccess || !Guid.TryParse(patientClaim, out var pid) || invoiceResult.Value!.PatientId != pid)
-                return Forbid();
-        }
 
         var result = await _sender.Send(command, ct);
         return result.IsSuccess ? NoContent() : UnprocessableEntity(result.Error);
@@ -236,7 +233,7 @@ public class InvoicesController : ControllerBase
         var paymentRequest = new AppCreatePaymentRequest
         {
             InvoiceId = id,
-            Amount = invoice.TotalAmount,
+            Amount = invoice.RemainingAmount > 0 ? invoice.RemainingAmount : invoice.TotalAmount,
             Currency = request.Currency ?? "EGP",
             PatientName = request.PatientName,
             PatientEmail = request.PatientEmail,
@@ -267,15 +264,32 @@ public class InvoicesController : ControllerBase
         [FromBody] PaymentWebhookPayload payload,
         CancellationToken ct)
     {
+        // Never accept unverified payments from a dev stub. Without a live
+        // gateway there is no way to prove the transaction reference is real,
+        // so an anonymous caller could mark any invoice as paid.
+        if (!_paymentGateway.IsLiveProvider)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+            {
+                received = true,
+                processed = false,
+                reason = "no_live_payment_provider"
+            });
+        }
+
         var verification = await _paymentGateway.VerifyPaymentAsync(payload.TransactionReference, ct);
         if (!verification.IsPaid)
             return Ok(new { received = true, processed = false }); // Always return 200 to provider
+
+        var verifiedAmount = verification.AmountPaid ?? payload.Amount;
+        if (verifiedAmount <= 0)
+            return Ok(new { received = true, processed = false, reason = "invalid_amount" });
 
         // Record the payment against the invoice
         var command = new RecordPaymentCommand
         {
             InvoiceId = payload.InvoiceId,
-            Amount = verification.AmountPaid ?? payload.Amount,
+            Amount = verifiedAmount,
             PaymentMethod = PaymentMethod.Online,
             ReferenceNumber = verification.TransactionId,
         };

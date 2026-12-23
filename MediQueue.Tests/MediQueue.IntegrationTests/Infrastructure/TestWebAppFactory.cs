@@ -54,6 +54,7 @@ public class TestWebAppFactory : WebApplicationFactory<Program>
         builder.UseSetting("JwtSettings:Issuer", "MediQueueTest");
         builder.UseSetting("JwtSettings:Audience", "MediQueueTestClient");
         builder.UseSetting("JwtSettings:ExpiryMinutes", "60");
+        builder.UseSetting("AzureStorage:ConnectionString", "");
 
         builder.ConfigureServices(services =>
         {
@@ -100,32 +101,36 @@ public class TestWebAppFactory : WebApplicationFactory<Program>
                 ["JwtSettings:Issuer"] = "MediQueueTest",
                 ["JwtSettings:Audience"] = "MediQueueTestClient",
                 ["JwtSettings:ExpiryMinutes"] = "60",
+                ["AzureStorage:ConnectionString"] = "",
             });
         });
     }
 
-    public HttpClient CreateAuthenticatedClient(string role = "Admin")
+    public HttpClient CreateAuthenticatedClient(
+        string role = "Admin",
+        params System.Security.Claims.Claim[] extraClaims)
     {
         var client = CreateClient();
-        var token = GenerateTestToken(role);
+        var token = GenerateTestToken(role, extraClaims);
         client.DefaultRequestHeaders.Authorization =
             new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
         return client;
     }
 
-    private static string GenerateTestToken(string role)
+    private static string GenerateTestToken(
+        string role,
+        System.Security.Claims.Claim[]? extraClaims = null)
     {
         var tokenHandler = new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler();
         var key = System.Text.Encoding.UTF8.GetBytes("TestSuperSecretKeyThatIsLongEnoughForHmacSha256!");
-        var claims = new[]
+        var claims = new List<System.Security.Claims.Claim>
         {
-            new System.Security.Claims.Claim(
-                System.Security.Claims.ClaimTypes.NameIdentifier, Guid.NewGuid().ToString()),
-            new System.Security.Claims.Claim(
-                System.Security.Claims.ClaimTypes.Role, role),
-            new System.Security.Claims.Claim(
-                System.Security.Claims.ClaimTypes.Name, $"test-{role.ToLower()}@mediqueue.com"),
+            new(System.Security.Claims.ClaimTypes.NameIdentifier, Guid.NewGuid().ToString()),
+            new(System.Security.Claims.ClaimTypes.Role, role),
+            new(System.Security.Claims.ClaimTypes.Name, $"test-{role.ToLower()}@mediqueue.com"),
         };
+        if (extraClaims is { Length: > 0 })
+            claims.AddRange(extraClaims);
         var token = new System.IdentityModel.Tokens.Jwt.JwtSecurityToken(
             issuer: "MediQueueTest",
             audience: "MediQueueTestClient",

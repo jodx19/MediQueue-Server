@@ -13,6 +13,12 @@ namespace MediQueue.Application.Interfaces;
 public interface IPaymentGatewayService
 {
     /// <summary>
+    /// True only when backed by a real payment provider capable of verifying
+    /// webhook transactions against an authoritative remote source.
+    /// </summary>
+    bool IsLiveProvider => false;
+
+    /// <summary>
     /// Creates a hosted checkout session for the given invoice.
     /// Returns a URL the patient navigates to in order to pay.
     /// </summary>
