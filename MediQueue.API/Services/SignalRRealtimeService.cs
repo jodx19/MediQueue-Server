@@ -20,24 +20,51 @@ public class SignalRRealtimeService : IRealtimeService
     }
 
     // SignalR group name that scopes every connection to its tenant.
-    //populated by ClinicHub.OnConnectedAsync from the "TenantId" JWT claim.
-    private string TenantGroup => $"tenant:{_tenantContext.TenantId}";
+    // Populated by ClinicHub.OnConnectedAsync from the "TenantId" JWT claim.
+    private string TenantGroup => ClinicHub.TenantGroup(_tenantContext.TenantId);
 
     public async Task SendToPatientAsync(Guid patientId, string eventName, object data)
     {
-        // Patient-scoped group is itself tenant-bound by JWT membership, but we
-        // target the tenant group intersection to guarantee no cross-tenant leak.
-        await _hubContext.Clients.Group($"patient:{patientId}").SendAsync(eventName, data);
+        if (_tenantContext.TenantId == Guid.Empty) return;
+
+        await _hubContext.Clients
+            .Group(ClinicHub.PatientGroup(_tenantContext.TenantId, patientId))
+            .SendAsync(eventName, data);
     }
 
     public async Task SendToDoctorAsync(Guid doctorId, string eventName, object data)
     {
-        await _hubContext.Clients.Group($"doctor:{doctorId}").SendAsync(eventName, data);
+        if (_tenantContext.TenantId == Guid.Empty) return;
+
+        await _hubContext.Clients
+            .Group(ClinicHub.DoctorGroup(_tenantContext.TenantId, doctorId))
+            .SendAsync(eventName, data);
     }
 
     public async Task SendToGroupAsync(string groupName, string eventName, object data)
     {
-        await _hubContext.Clients.Group(groupName).SendAsync(eventName, data);
+        if (_tenantContext.TenantId == Guid.Empty || string.IsNullOrWhiteSpace(groupName)) return;
+
+        var tenantGroup = TenantGroup;
+        var tenantPrefix = $"{tenantGroup}:";
+
+        string scopedGroup;
+        if (string.Equals(groupName, tenantGroup, StringComparison.OrdinalIgnoreCase) ||
+            groupName.StartsWith(tenantPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            scopedGroup = groupName;
+        }
+        else if (groupName.StartsWith("tenant:", StringComparison.OrdinalIgnoreCase))
+        {
+            // Refuse cross-tenant targeting
+            return;
+        }
+        else
+        {
+            scopedGroup = $"{tenantPrefix}{groupName}";
+        }
+
+        await _hubContext.Clients.Group(scopedGroup).SendAsync(eventName, data);
     }
 
     public async Task BroadcastAsync(string eventName, object data)
@@ -55,12 +82,15 @@ public class SignalRRealtimeService : IRealtimeService
 
     public async Task NotifySlotUpdatedAsync(Guid doctorId, DateOnly date)
     {
-        // Both doctor-scoped and admin-scoped notifications must stay within the
-        // current tenant's SignalR group only.
+        if (_tenantContext.TenantId == Guid.Empty) return;
+
+        // Both doctor-scoped and clinic-wide notifications stay strictly inside
+        // the current tenant's SignalR namespace.
         var tenantGroup = TenantGroup;
+        var doctorGroup = ClinicHub.DoctorGroup(_tenantContext.TenantId, doctorId);
         var dateStr = date.ToString("yyyy-MM-dd");
 
-        await _hubContext.Clients.Group($"doctor:{doctorId}")
+        await _hubContext.Clients.Group(doctorGroup)
             .SendAsync("NotifySlotUpdated", doctorId, dateStr);
         await _hubContext.Clients.Group(tenantGroup)
             .SendAsync("NotifySlotUpdated", doctorId, dateStr);
@@ -68,9 +98,10 @@ public class SignalRRealtimeService : IRealtimeService
 
     public async Task NotifyPrescriptionReadyAsync(Guid patientId, Guid visitId)
     {
-        // Patient channel is already JWT-bound; tenant isolation is enforced by
-        // ClinicHub group membership (only this tenant's users can subscribe).
-        await _hubContext.Clients.Group($"patient:{patientId}")
+        if (_tenantContext.TenantId == Guid.Empty) return;
+
+        await _hubContext.Clients
+            .Group(ClinicHub.PatientGroup(_tenantContext.TenantId, patientId))
             .SendAsync("NotifyPrescriptionReady", patientId, visitId);
     }
 

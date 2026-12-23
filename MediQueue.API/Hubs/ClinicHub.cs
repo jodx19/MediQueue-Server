@@ -18,6 +18,26 @@ public class ClinicHub : Hub
         _logger = logger;
     }
 
+    public static string TenantGroup(Guid tenantId) => $"tenant:{tenantId}";
+    public static string DoctorGroup(Guid tenantId, Guid doctorId) => $"tenant:{tenantId}:doctor:{doctorId}";
+    public static string PatientGroup(Guid tenantId, Guid patientId) => $"tenant:{tenantId}:patient:{patientId}";
+    public static string AdminGroup(Guid tenantId) => $"tenant:{tenantId}:admin";
+
+    private bool TryGetTenantId(out Guid tenantId)
+    {
+        var raw = Context.User?.FindFirst("TenantId")?.Value;
+        return Guid.TryParse(raw, out tenantId) && tenantId != Guid.Empty;
+    }
+
+    private string? GetRole() => Context.User?.FindFirst(ClaimTypes.Role)?.Value;
+
+    private bool TryGetClaimGuid(string claimName, string altClaimName, out Guid value)
+    {
+        var raw = Context.User?.FindFirst(claimName)?.Value
+               ?? Context.User?.FindFirst(altClaimName)?.Value;
+        return Guid.TryParse(raw, out value) && value != Guid.Empty;
+    }
+
     public override async Task OnConnectedAsync()
     {
         var connectionId = Context.ConnectionId;
@@ -26,13 +46,11 @@ public class ClinicHub : Hub
         // Multi-tenant isolation: assign each connection to its tenant-scoped
         // SignalR group so broadcasts never leak cross-tenant. The "TenantId"
         // claim is emitted by TokenService.GenerateJwtToken (PascalCase).
-        var tenantId = Context.User?
-            .FindFirst("TenantId")?.Value;
-
-        if (string.IsNullOrEmpty(tenantId))
+        if (!TryGetTenantId(out var tenantId) ||
+            string.Equals(GetRole(), "SuperAdmin", StringComparison.OrdinalIgnoreCase))
         {
             _logger.LogWarning(
-                "SignalR connection rejected: missing TenantId claim. ConnectionId={ConnectionId}, UserId={UserId}",
+                "SignalR connection rejected: missing or invalid TenantId claim. ConnectionId={ConnectionId}, UserId={UserId}",
                 connectionId, userId);
             Context.Abort();
             return;
@@ -40,11 +58,11 @@ public class ClinicHub : Hub
 
         await Groups.AddToGroupAsync(
             Context.ConnectionId,
-            $"tenant:{tenantId}");
+            TenantGroup(tenantId));
 
         _logger.LogInformation(
             "SignalR client connected. ConnectionId={ConnectionId}, UserId={UserId}, TenantId={TenantId}",
-            connectionId, userId, tenantId ?? "(none)");
+            connectionId, userId, tenantId);
 
         await base.OnConnectedAsync();
     }
@@ -54,27 +72,25 @@ public class ClinicHub : Hub
         var connectionId = Context.ConnectionId;
         var userId = Context.UserIdentifier ?? "anonymous";
 
-        var tenantId = Context.User?
-            .FindFirst("TenantId")?.Value;
-
-        if (!string.IsNullOrEmpty(tenantId))
+        var hasTenant = TryGetTenantId(out var tenantId);
+        if (hasTenant)
         {
             await Groups.RemoveFromGroupAsync(
                 Context.ConnectionId,
-                $"tenant:{tenantId}");
+                TenantGroup(tenantId));
         }
 
         if (exception is not null)
         {
             _logger.LogWarning(exception,
                 "SignalR client disconnected with error. ConnectionId={ConnectionId}, UserId={UserId}, TenantId={TenantId}",
-                connectionId, userId, tenantId ?? "(none)");
+                connectionId, userId, hasTenant ? tenantId.ToString() : "(none)");
         }
         else
         {
             _logger.LogInformation(
                 "SignalR client disconnected gracefully. ConnectionId={ConnectionId}, UserId={UserId}, TenantId={TenantId}",
-                connectionId, userId, tenantId ?? "(none)");
+                connectionId, userId, hasTenant ? tenantId.ToString() : "(none)");
         }
 
         await base.OnDisconnectedAsync(exception);
@@ -82,64 +98,129 @@ public class ClinicHub : Hub
 
     public async Task JoinDoctorGroup(string doctorId)
     {
-        var groupName = $"doctor:{doctorId}";
-        await Groups.AddToGroupAsync(Context.ConnectionId, groupName);
+        if (!TryGetTenantId(out var tenantId))
+            throw new HubException("Missing or invalid tenant context.");
+
+        if (!Guid.TryParse(doctorId, out var requestedDoctorId) || requestedDoctorId == Guid.Empty)
+            throw new HubException("Invalid doctor identifier.");
+
+        var role = GetRole();
+        if (!string.Equals(role, "Doctor", StringComparison.OrdinalIgnoreCase) ||
+            !TryGetClaimGuid("DoctorId", "doctorId", out var claimDoctorId) ||
+            claimDoctorId != requestedDoctorId)
+        {
+            _logger.LogWarning(
+                "SignalR JoinDoctorGroup denied. UserId={UserId}, TenantId={TenantId}, Role={Role}",
+                Context.UserIdentifier ?? "anonymous", tenantId, role ?? "(none)");
+            throw new HubException("Unauthorized to join doctor group.");
+        }
+
+        await Groups.AddToGroupAsync(Context.ConnectionId, DoctorGroup(tenantId, requestedDoctorId));
     }
 
     public async Task JoinPatientGroup(string patientId)
     {
-        var groupName = $"patient:{patientId}";
-        await Groups.AddToGroupAsync(Context.ConnectionId, groupName);
+        if (!TryGetTenantId(out var tenantId))
+            throw new HubException("Missing or invalid tenant context.");
+
+        if (!Guid.TryParse(patientId, out var requestedPatientId) || requestedPatientId == Guid.Empty)
+            throw new HubException("Invalid patient identifier.");
+
+        var role = GetRole();
+        if (!string.Equals(role, "Patient", StringComparison.OrdinalIgnoreCase) ||
+            !TryGetClaimGuid("PatientId", "patientId", out var claimPatientId) ||
+            claimPatientId != requestedPatientId)
+        {
+            _logger.LogWarning(
+                "SignalR JoinPatientGroup denied. UserId={UserId}, TenantId={TenantId}, Role={Role}",
+                Context.UserIdentifier ?? "anonymous", tenantId, role ?? "(none)");
+            throw new HubException("Unauthorized to join patient group.");
+        }
+
+        await Groups.AddToGroupAsync(Context.ConnectionId, PatientGroup(tenantId, requestedPatientId));
     }
 
     public async Task JoinAdminGroup()
     {
-        var role = Context.User?.FindFirst(ClaimTypes.Role)?.Value;
-        if (string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase))
+        if (!TryGetTenantId(out var tenantId))
+            throw new HubException("Missing or invalid tenant context.");
+
+        var role = GetRole();
+        if (!string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase))
         {
-            await Groups.AddToGroupAsync(Context.ConnectionId, "admin");
+            _logger.LogWarning(
+                "SignalR JoinAdminGroup denied. UserId={UserId}, TenantId={TenantId}, Role={Role}",
+                Context.UserIdentifier ?? "anonymous", tenantId, role ?? "(none)");
+            throw new HubException("Unauthorized to join admin group.");
         }
+
+        await Groups.AddToGroupAsync(Context.ConnectionId, AdminGroup(tenantId));
     }
 
     public async Task LeaveGroup(string groupName)
     {
+        if (!TryGetTenantId(out var tenantId))
+            throw new HubException("Missing or invalid tenant context.");
+
+        if (string.IsNullOrWhiteSpace(groupName))
+            throw new HubException("Invalid group name.");
+
+        var tenantPrefix = $"{TenantGroup(tenantId)}:";
+        if (!groupName.StartsWith(tenantPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning(
+                "SignalR LeaveGroup denied for non-tenant group. UserId={UserId}, TenantId={TenantId}",
+                Context.UserIdentifier ?? "anonymous", tenantId);
+            throw new HubException("Unauthorized to leave the specified group.");
+        }
+
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, groupName);
     }
 
     public async Task NotifyAppointmentConfirmed(Guid appointmentId, string patientName)
     {
-        // Multi-tenant isolation: never broadcast Clients.All.
-        // The "TenantId" claim (PascalCase) is stamped in OnConnectedAsync above.
-        var tenantId = Context.User?.FindFirst("TenantId")?.Value;
-        if (string.IsNullOrEmpty(tenantId)) return;
-        await Clients.Group($"tenant:{tenantId}")
+        if (!TryGetTenantId(out var tenantId)) return;
+        await Clients.Group(TenantGroup(tenantId))
             .SendAsync("NotifyAppointmentConfirmed", appointmentId, patientName);
     }
 
     public async Task NotifyAppointmentCancelled(Guid appointmentId, string reason)
     {
-        var tenantId = Context.User?.FindFirst("TenantId")?.Value;
-        if (string.IsNullOrEmpty(tenantId)) return;
-        await Clients.Group($"tenant:{tenantId}")
+        if (!TryGetTenantId(out var tenantId)) return;
+        await Clients.Group(TenantGroup(tenantId))
             .SendAsync("NotifyAppointmentCancelled", appointmentId, reason);
     }
 
     public async Task NotifyAppointmentRescheduled(Guid appointmentId, DateTime newDateTime)
     {
-        var tenantId = Context.User?.FindFirst("TenantId")?.Value;
-        if (string.IsNullOrEmpty(tenantId)) return;
-        await Clients.Group($"tenant:{tenantId}")
+        if (!TryGetTenantId(out var tenantId)) return;
+        await Clients.Group(TenantGroup(tenantId))
             .SendAsync("NotifyAppointmentRescheduled", appointmentId, newDateTime);
     }
 
     public async Task NotifySlotUpdated(Guid doctorId, DateOnly date)
     {
-        var tenantId = Context.User?.FindFirst("TenantId")?.Value;
-        if (string.IsNullOrEmpty(tenantId)) return;
-        await Clients.Group($"tenant:{tenantId}")
+        if (!TryGetTenantId(out var tenantId)) return;
+        await Clients.Group(TenantGroup(tenantId))
             .SendAsync("NotifySlotUpdated", doctorId, date.ToString("yyyy-MM-dd"));
     }
 
     public async Task NotifyPrescriptionReady(Guid patientId, Guid visitId)
-        => await Clients.Group($"patient:{patientId}").SendAsync("NotifyPrescriptionReady", patientId, visitId);
+    {
+        if (!TryGetTenantId(out var tenantId))
+            throw new HubException("Missing or invalid tenant context.");
+
+        var role = GetRole();
+        if (!string.Equals(role, "Doctor", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning(
+                "SignalR NotifyPrescriptionReady denied. UserId={UserId}, TenantId={TenantId}, Role={Role}",
+                Context.UserIdentifier ?? "anonymous", tenantId, role ?? "(none)");
+            throw new HubException("Unauthorized to notify prescription readiness.");
+        }
+
+        await Clients.Group(PatientGroup(tenantId, patientId))
+            .SendAsync("NotifyPrescriptionReady", patientId, visitId);
+    }
 }
