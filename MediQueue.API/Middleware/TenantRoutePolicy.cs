@@ -139,6 +139,17 @@ internal static class TenantRoutePolicy
            && NormalizePath(request.Path).Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Patient MRN + DOB login endpoint (POST /api/auth/patient-login).
+    /// On shared-hosting domains (*.runasp.net / *.databaseasp.net), the middleware
+    /// leaves tenant context unresolved (never trusting X-Subdomain) so
+    /// PatientLoginCommandHandler can resolve the tenant authoritatively from the
+    /// explicit ClinicSubdomain field in the request body and DB.
+    /// </summary>
+    public static bool IsSharedHostPatientLoginEndpoint(HttpRequest request)
+        => HttpMethods.IsPost(request.Method)
+           && NormalizePath(request.Path).Equals("/api/auth/patient-login", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Anonymous clinic-scoped endpoints that require a resolved clinic context and
     /// MUST fail closed when no clinic host can be resolved (e.g., shared hosting).
     /// </summary>

@@ -1,4 +1,5 @@
 using System;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using FluentValidation;
@@ -16,6 +17,13 @@ public class PatientLoginCommand : IRequest<Result<AuthResponseDto>>
 {
     public string MRN { get; set; } = string.Empty;
     public DateOnly DateOfBirth { get; set; }
+
+    /// <summary>
+    /// Explicit clinic subdomain slug used on shared-hosting deployments
+    /// (e.g. *.runasp.net) where no clinic subdomain is present in the Host header.
+    /// Ignored/verified against the host tenant on custom subdomains.
+    /// </summary>
+    public string? ClinicSubdomain { get; set; }
 }
 
 public class PatientLoginCommandValidator : AbstractValidator<PatientLoginCommand>
@@ -52,23 +60,58 @@ public class PatientLoginCommandHandler : IRequestHandler<PatientLoginCommand, R
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     }
 
+    private static readonly Regex ClinicSubdomainSlugRegex = new(
+        @"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     public async Task<Result<AuthResponseDto>> Handle(PatientLoginCommand request, CancellationToken cancellationToken)
     {
-        if (_currentUser.TenantId == Guid.Empty)
-        {
-            return Result<AuthResponseDto>.Failure("Tenant context is required.");
-        }
-
+        const string genericFailure = "Invalid MRN or Date of Birth.";
         var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
-        var tenant = await _tenantRepository.GetByIdAsync(_currentUser.TenantId, cancellationToken);
-        if (tenant is null || tenant.IsDeleted || !tenant.CanAccess(utcNow))
+        Tenant? tenant;
+        Guid effectiveTenantId;
+
+        if (_currentUser.TenantId != Guid.Empty)
         {
-            return Result<AuthResponseDto>.Failure("Invalid MRN or Date of Birth.");
+            tenant = await _tenantRepository.GetByIdAsync(_currentUser.TenantId, cancellationToken);
+            if (tenant is null || tenant.IsDeleted || !tenant.CanAccess(utcNow))
+            {
+                return Result<AuthResponseDto>.Failure(genericFailure);
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.ClinicSubdomain))
+            {
+                var requestedSlug = request.ClinicSubdomain.Trim().ToLowerInvariant();
+                if (!string.Equals(requestedSlug, tenant.Subdomain, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Result<AuthResponseDto>.Failure(genericFailure);
+                }
+            }
+
+            effectiveTenantId = tenant.Id;
+        }
+        else
+        {
+            // Shared-hosting path: require an explicit, valid ClinicSubdomain in the body
+            // and verify it authoritatively against the database. Never leak existence.
+            var slug = request.ClinicSubdomain?.Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(slug) || slug.Length > 50 || !ClinicSubdomainSlugRegex.IsMatch(slug))
+            {
+                return Result<AuthResponseDto>.Failure(genericFailure);
+            }
+
+            tenant = await _tenantRepository.GetBySubdomainAsync(slug, cancellationToken);
+            if (tenant is null || tenant.IsDeleted || !tenant.CanAccess(utcNow))
+            {
+                return Result<AuthResponseDto>.Failure(genericFailure);
+            }
+
+            effectiveTenantId = tenant.Id;
         }
 
-        if (!TenantScopedCacheKeys.TryPatientLoginAttempts(_currentUser.TenantId, request.MRN, out var cacheKey))
+        if (!TenantScopedCacheKeys.TryPatientLoginAttempts(effectiveTenantId, request.MRN, out var cacheKey))
         {
-            return Result<AuthResponseDto>.Failure("Invalid MRN or Date of Birth.");
+            return Result<AuthResponseDto>.Failure(genericFailure);
         }
 
         var attempts = await _cacheService.GetAsync<int>(cacheKey);
@@ -78,17 +121,20 @@ public class PatientLoginCommandHandler : IRequestHandler<PatientLoginCommand, R
             return Result<AuthResponseDto>.Failure("Account temporarily locked. Try again in 15 minutes.");
         }
 
-        var patient = await _unitOfWork.Patients.GetByMRNAsync(request.MRN.Trim());
-        if (patient == null || patient.TenantId != _currentUser.TenantId)
+        var patient = await _unitOfWork.Patients.GetByMRNForTenantAsync(
+            effectiveTenantId,
+            request.MRN.Trim(),
+            cancellationToken);
+        if (patient == null || patient.TenantId != effectiveTenantId)
         {
             await _cacheService.SetAsync(cacheKey, attempts + 1, TimeSpan.FromMinutes(15));
-            return Result<AuthResponseDto>.Failure("Invalid MRN or Date of Birth.");
+            return Result<AuthResponseDto>.Failure(genericFailure);
         }
 
         if (patient.DateOfBirth != request.DateOfBirth)
         {
             await _cacheService.SetAsync(cacheKey, attempts + 1, TimeSpan.FromMinutes(15));
-            return Result<AuthResponseDto>.Failure("Invalid MRN or Date of Birth.");
+            return Result<AuthResponseDto>.Failure(genericFailure);
         }
 
         if (!patient.IsActive)
@@ -124,10 +170,10 @@ public class PatientLoginCommandHandler : IRequestHandler<PatientLoginCommand, R
             await _unitOfWork.SaveChangesAsync(cancellationToken);
         }
 
-        if (user.TenantId != _currentUser.TenantId || !user.IsActive)
+        if (user.TenantId != effectiveTenantId || !user.IsActive)
         {
-            return Result<AuthResponseDto>.Failure(user.TenantId != _currentUser.TenantId
-                ? "Invalid MRN or Date of Birth."
+            return Result<AuthResponseDto>.Failure(user.TenantId != effectiveTenantId
+                ? genericFailure
                 : "User account is deactivated.");
         }
 
