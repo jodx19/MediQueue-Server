@@ -73,6 +73,15 @@ public class AttachmentsController : ControllerBase
         var attachment = await _unitOfWork.Attachments.GetByIdAsync(id);
         if (attachment is null) return NotFound();
 
+        // Patient portal users may only download their own attachments.
+        // Staff access remains tenant-scoped by the global query filter.
+        if (User.IsInRole("Patient"))
+        {
+            var patientClaim = User.FindFirst("PatientId")?.Value ?? User.FindFirst("patientId")?.Value;
+            if (!Guid.TryParse(patientClaim, out var patientId) || patientId != attachment.PatientId)
+                return Forbid();
+        }
+
         // Generate a signed URL valid for 10 minutes
         var signedUrl = await _storage.GetDownloadUrlAsync(attachment.FileUrl, expiryMinutes: 10);
 

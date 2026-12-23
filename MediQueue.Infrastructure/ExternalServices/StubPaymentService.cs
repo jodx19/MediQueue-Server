@@ -28,6 +28,8 @@ namespace MediQueue.Infrastructure.ExternalServices;
 /// </summary>
 public class StubPaymentService : IPaymentGatewayService
 {
+    public bool IsLiveProvider => false;
+
     private readonly ILogger<StubPaymentService> _logger;
 
     public StubPaymentService(ILogger<StubPaymentService> logger)
