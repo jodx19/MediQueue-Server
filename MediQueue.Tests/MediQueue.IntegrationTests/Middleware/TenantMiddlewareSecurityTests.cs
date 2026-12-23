@@ -139,7 +139,7 @@ public class TenantMiddlewareSecurityTests
         authBody.GetProperty("data").GetProperty("tenantId").GetGuid().Should().Be(TenantBetaId);
 
         // Anonymous clinic-scoped routes fail closed with 400 (even if attacker sends X-Subdomain).
-        foreach (var anonPath in new[] { "/api/auth/patient-login", "/api/auth/register", "/api/patients/self-register", "/api/auth/verify-email" })
+        foreach (var anonPath in new[] { "/api/auth/register", "/api/patients/self-register", "/api/auth/verify-email" })
         {
             using var anonReq = CreateRequest(HttpMethod.Post, $"https://{sharedHost}{anonPath}");
             anonReq.Headers.Add("X-Subdomain", "clinic-alpha");
@@ -148,6 +148,18 @@ public class TenantMiddlewareSecurityTests
 
             anonRes.StatusCode.Should().Be(HttpStatusCode.BadRequest, $"anonymous clinic route {anonPath} must fail closed on {sharedHost}");
             await AssertSanitizedApiFailureAsync(anonRes, "clinic-alpha", sharedHost);
+        }
+
+        // Patient login on shared hosting NEVER trusts X-Subdomain header: without a valid
+        // body ClinicSubdomain it must fail closed (401/422, never 200).
+        using (var plReq = CreateRequest(HttpMethod.Post, $"https://{sharedHost}/api/auth/patient-login"))
+        {
+            plReq.Headers.Add("X-Subdomain", "clinic-alpha");
+            plReq.Content = JsonContent.Create(new { MRN = "MRN-001", DateOfBirth = "1990-01-01" });
+            using var plRes = await client.SendAsync(plReq);
+
+            plRes.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+            await AssertSanitizedApiFailureAsync(plRes, "clinic-alpha", sharedHost);
         }
     }
 

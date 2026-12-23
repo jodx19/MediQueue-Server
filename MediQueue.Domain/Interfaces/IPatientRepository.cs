@@ -13,6 +13,7 @@ public interface IPatientRepository
     Task<Patient?> GetByIdAsync(Guid id);
     Task<Patient?> GetByNationalIdAsync(string nationalId);
     Task<Patient?> GetByMRNAsync(string mrn);
+    Task<Patient?> GetByMRNForTenantAsync(Guid tenantId, string mrn, CancellationToken ct = default);
     Task<PagedResult<Patient>> SearchAsync(string term, int page, int size);
     Task AddAsync(Patient patient);
     Task UpdateAsync(Patient patient);

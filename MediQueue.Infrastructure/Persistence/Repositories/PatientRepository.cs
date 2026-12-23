@@ -32,16 +32,26 @@ public class PatientRepository : IPatientRepository
     }
 
     public async Task<Patient?> GetByMRNAsync(string medicalRecordNumber)
+        => await GetByMRNForTenantAsync(_context.CurrentTenantId, medicalRecordNumber);
+
+    public async Task<Patient?> GetByMRNForTenantAsync(
+        Guid tenantId,
+        string medicalRecordNumber,
+        CancellationToken ct = default)
     {
-        // IgnoreQueryFilters bypasses soft-delete only; tenant scope is always enforced.
+        if (tenantId == Guid.Empty)
+            return null;
+
+        // IgnoreQueryFilters bypasses ambient tenant/soft-delete filters only because
+        // both explicit TenantId scoping and !IsDeleted are enforced below.
         return await _context.Patients
             .IgnoreQueryFilters()
-            .Where(p => p.TenantId == _context.CurrentTenantId && !p.IsDeleted)
+            .Where(p => p.TenantId == tenantId && !p.IsDeleted)
             .AsNoTracking()
             .Include(p => p.Allergies)
             .Include(p => p.ChronicConditions)
             .Include(p => p.CurrentMedications)
-            .FirstOrDefaultAsync(p => p.MedicalRecordNumber == medicalRecordNumber);
+            .FirstOrDefaultAsync(p => p.MedicalRecordNumber == medicalRecordNumber, ct);
     }
 
     public async Task<Patient?> GetByNationalIdAsync(string nationalId)
