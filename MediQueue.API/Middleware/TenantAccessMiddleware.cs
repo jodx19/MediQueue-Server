@@ -46,6 +46,7 @@ public class TenantAccessMiddleware
     {
         if (TenantRoutePolicy.IsSystemExcluded(context.Request.Path)
             || TenantRoutePolicy.IsPublicTenantOnboarding(context.Request)
+            || TenantRoutePolicy.IsPublicAssistantEndpoint(context.Request)
             || TenantRoutePolicy.IsPreAuthCredentialEndpoint(context.Request))
         {
             await _next(context);

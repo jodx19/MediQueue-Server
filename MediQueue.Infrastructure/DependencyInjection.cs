@@ -126,6 +126,14 @@ public static class DependencyInjection
         services.Configure<GptDrugInteractionOptions>(configuration.GetSection(GptDrugInteractionOptions.SectionName));
         services.AddHttpClient<IDrugInteractionService, GptDrugInteractionService>();
 
+        // 4b2. Public Landing Assistant ("Ask Here") — OpenAI-compatible (Groq / Gemini / OpenRouter / GitHub)
+        //      Configure via env vars or user-secrets: PublicAssistant__ApiKey, PublicAssistant__BaseUrl, PublicAssistant__Model
+        services.Configure<PublicAssistantOptions>(configuration.GetSection(PublicAssistantOptions.SectionName));
+        services.AddHttpClient<IPublicAssistantService, OpenAiCompatibleAssistantService>(client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(15);
+        });
+
         // 4c. Payment Gateway — currently Stub (no real provider integrated yet)
         //     To switch: replace StubPaymentService with PaymobPaymentService / FawryPaymentService
         //     and configure the provider credentials via env vars.
