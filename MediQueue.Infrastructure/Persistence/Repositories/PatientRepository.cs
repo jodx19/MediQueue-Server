@@ -1,5 +1,6 @@
 // e:\ITI\MY-Projects\MediQueue EMR Clinic System\MediQueue.Server\MediQueue.Infrastructure\Persistence\Repositories\PatientRepository.cs
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -131,5 +132,13 @@ public class PatientRepository : IPatientRepository
             patient.SoftDelete();
             _context.Patients.Update(patient);
         }
+    }
+
+    public async Task<List<Patient>> GetAllForExportAsync(CancellationToken ct = default)
+    {
+        return await _context.Patients
+            .AsNoTracking()
+            .OrderBy(p => p.CreatedAt)
+            .ToListAsync(ct);
     }
 }

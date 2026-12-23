@@ -1,5 +1,6 @@
 // e:\ITI\MY-Projects\MediQueue EMR Clinic System\MediQueue.Server\MediQueue.Domain\Interfaces\IPatientRepository.cs
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using MediQueue.Domain.Entities;
@@ -18,4 +19,5 @@ public interface IPatientRepository
     Task UpdateAsync(Patient patient);
     Task<int> CountAsync();
     Task SoftDeleteAsync(Guid id);
+    Task<List<Patient>> GetAllForExportAsync(CancellationToken ct = default);
 }
