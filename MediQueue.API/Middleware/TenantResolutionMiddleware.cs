@@ -128,6 +128,14 @@ public class TenantResolutionMiddleware
         //    and never fall back to an arbitrary tenant.
         if (IsSharedHostingDomain(host))
         {
+            // Patient login may carry an explicit ClinicSubdomain in the JSON body;
+            // leave ITenantContext unresolved so PatientLoginCommandHandler validates
+            // it authoritatively against the DB (X-Subdomain header is still ignored).
+            if (TenantRoutePolicy.IsSharedHostPatientLoginEndpoint(context.Request))
+            {
+                return true;
+            }
+
             if (TenantRoutePolicy.IsAnonymousClinicScopedEndpoint(context.Request))
             {
                 await TenantErrorResponses.WriteInvalidHostAsync(context);
