@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk.Web">
+﻿<Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
     <RootNamespace>MediQueue.API</RootNamespace>
     <AssemblyName>MediQueue.API</AssemblyName>
+    <UserSecretsId>5ae55d6e-09a7-43a2-ae41-ac0e0d26e85c</UserSecretsId>
   </PropertyGroup>
 
   <ItemGroup>

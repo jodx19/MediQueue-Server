@@ -69,6 +69,15 @@ internal static class TenantRoutePolicy
     }
 
     /// <summary>
+    /// Stateless public Landing Page AI assistant endpoint:
+    /// - POST /api/public/assistant/chat
+    /// Explicitly matched by HTTP verb and exact path so no broad /api/public exemption exists.
+    /// </summary>
+    public static bool IsPublicAssistantEndpoint(HttpRequest request)
+        => HttpMethods.IsPost(request.Method)
+           && NormalizePath(request.Path).Equals("/api/public/assistant/chat", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Explicit SuperAdmin-only platform management endpoints on TenantsController:
     /// - GET /api/tenants
     /// - PUT /api/tenants/{id:guid}/suspend

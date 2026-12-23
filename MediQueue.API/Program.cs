@@ -133,6 +133,19 @@ try
                     QueueLimit        = 0,
                 }));
 
+        // ── Public AI Assistant — 12 req/min per IP ─────────────────────────
+        // Protects free-tier upstream LLM quotas against bot spam on the landing page.
+        options.AddPolicy("PublicAssistantPolicy", httpContext =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit       = rlConfig.GetValue<int>("PublicAssistantPolicy:PermitLimit", 12),
+                    Window            = TimeSpan.FromMinutes(rlConfig.GetValue<int>("PublicAssistantPolicy:WindowMinutes", 1)),
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit        = 0,
+                }));
+
         // ── 429 response — matches ApiResponse<T> shape ──────────────────────
         // Angular api-response.interceptor reads response.data
         options.OnRejected = async (context, cancellationToken) =>

@@ -68,6 +68,7 @@ public class TenantResolutionMiddleware
 
         if (TenantRoutePolicy.IsSystemExcluded(context.Request.Path)
             || TenantRoutePolicy.IsPublicTenantOnboarding(context.Request)
+            || TenantRoutePolicy.IsPublicAssistantEndpoint(context.Request)
             || TenantRoutePolicy.IsSuperAdminPlatformEndpoint(context.Request))
         {
             await _next(context);
